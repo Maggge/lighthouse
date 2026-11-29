@@ -15,6 +15,7 @@ import argparse
 import configparser
 import glob
 import gzip
+import ipaddress
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ DEFAULTS = {
     "scan_containers": "true",
     "scan_rootless_podman": "true",
     "check_updates": "true",
+    "ignore_ephemeral_loopback_ports": "true",
 }
 
 UNIT_TYPES = ("service", "timer", "socket")
@@ -666,7 +668,28 @@ def _split_addr(local):
     return host, port
 
 
-def collect_ports():
+def ephemeral_port_range():
+    """Port range the kernel hands out for outgoing/auto-bound sockets."""
+    try:
+        low, high = (int(x) for x in read_file("/proc/sys/net/ipv4/ip_local_port_range", "").split())
+        return low, high
+    except ValueError:
+        return 32768, 60999
+
+
+def _is_ephemeral_loopback(bind_address, port, port_range):
+    """IDEs, language servers, browsers etc. listen on 127.0.0.1 with a random port that
+    changes on every start. Reporting them would fill the history with added/removed noise."""
+    if not port_range[0] <= port <= port_range[1]:
+        return False
+    try:
+        return ipaddress.ip_address(bind_address).is_loopback
+    except ValueError:
+        return False
+
+
+def collect_ports(ignore_ephemeral_loopback=True):
+    port_range = ephemeral_port_range() if ignore_ephemeral_loopback else None
     out = run(["ss", "-H", "-tulpn"]) or run(["ss", "-tulpn"])
     if out is None:
         raise RuntimeError("ss not available")
@@ -680,6 +703,8 @@ def collect_ports():
             continue
         host, port = _split_addr(parts[4])
         if not port.isdigit():
+            continue
+        if port_range and _is_ephemeral_loopback(host, int(port), port_range):
             continue
         proc_info = " ".join(parts[6:]) if len(parts) > 6 else ""
         pname = re.search(r'\(\("([^"]+)"', proc_info)
@@ -860,7 +885,7 @@ def build_report(cfg, scan_containers=True):
         "cronjobs": section("cronjobs", collect_cron),
         "settings": settings,
         "interfaces": section("interfaces", collect_interfaces),
-        "ports": section("ports", collect_ports),
+        "ports": section("ports", collect_ports, cfg.getboolean("ignore_ephemeral_loopback_ports")),
     }
     if scan_containers:
         report["containers"] = collect_containers(cfg.getboolean("scan_rootless_podman"), errors)

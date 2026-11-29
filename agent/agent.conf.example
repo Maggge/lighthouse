@@ -15,3 +15,6 @@ scan_containers = true
 scan_rootless_podman = true
 # Count pending updates (apt-get -s / dnf -C check-update; uses the local cache only)
 check_updates = true
+# Skip listening ports on 127.0.0.1/::1 in the kernel's ephemeral range (ip_local_port_range).
+# IDEs, language servers and browsers open those with a new random port on every start.
+ignore_ephemeral_loopback_ports = true

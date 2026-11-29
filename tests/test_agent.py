@@ -180,3 +180,26 @@ def test_split_addr():
     assert agent._split_addr("127.0.0.53%lo:53") == ("127.0.0.53", "53")
     assert agent._split_addr("[fe80::1%eth0]:546") == ("fe80::1", "546")
     assert agent._split_addr("*:5353") == ("*", "5353")
+
+
+SS_OUTPUT = """\
+tcp   LISTEN 0 4096   127.0.0.53%lo:53     0.0.0.0:* users:(("systemd-resolve",pid=1,fd=1))
+tcp   LISTEN 0 128    127.0.0.1:631        0.0.0.0:* users:(("cupsd",pid=2,fd=1))
+tcp   LISTEN 0 511    127.0.0.1:43029      0.0.0.0:* users:(("code",pid=3,fd=1))
+tcp   LISTEN 0 511    [::1]:39479          [::]:*    users:(("claude",pid=4,fd=1))
+tcp   LISTEN 0 4096   0.0.0.0:45000        0.0.0.0:* users:(("app",pid=5,fd=1))
+udp   UNCONN 0 0      127.0.0.1:323        0.0.0.0:* users:(("chronyd",pid=6,fd=1))
+"""
+
+
+def test_ports_skip_ephemeral_loopback(monkeypatch):
+    monkeypatch.setattr(agent, "run", lambda cmd, **kw: SS_OUTPUT)
+    monkeypatch.setattr(agent, "_pid_unit", lambda pid: None)
+    monkeypatch.setattr(agent, "ephemeral_port_range", lambda: (32768, 60999))
+
+    ports = {(p["bind_address"], p["port"]) for p in agent.collect_ports()}
+    # fixed loopback services and ephemeral ports on all addresses stay
+    assert ports == {("127.0.0.53", 53), ("127.0.0.1", 631), ("0.0.0.0", 45000), ("127.0.0.1", 323)}
+
+    everything = {(p["bind_address"], p["port"]) for p in agent.collect_ports(ignore_ephemeral_loopback=False)}
+    assert {("127.0.0.1", 43029), ("::1", 39479)} <= everything
