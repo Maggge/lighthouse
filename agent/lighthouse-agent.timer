@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Lighthouse inventory scan
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+# Run at boot if the last scheduled run was missed (host was off)
+Persistent=true
+
+[Install]
+WantedBy=timers.target

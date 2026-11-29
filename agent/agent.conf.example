@@ -1,0 +1,17 @@
+[agent]
+# Lighthouse server
+server_url = https://lighthouse.example.org
+# Shared key, only used once to register and obtain the per-host token
+enrollment_key = change-me-enrollment
+verify_tls = true
+# Custom CA bundle (internal PKI), empty = system CAs
+ca_file =
+token_file = /var/lib/lighthouse/token
+# HTTP timeout in seconds
+timeout = 120
+
+# Docker/Podman containers (also rootless Podman of all users with /run/user/<uid>)
+scan_containers = true
+scan_rootless_podman = true
+# Count pending updates (apt-get -s / dnf -C check-update; uses the local cache only)
+check_updates = true

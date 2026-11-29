@@ -1,0 +1,182 @@
+"""Parser tests for the agent against fake root filesystems (Debian, Alpine, Arch, RPM output)."""
+
+import os
+import textwrap
+
+import pytest
+
+import lighthouse_agent as agent
+from lighthouse.schemas.report import ContainerReport
+
+
+def write(root, path, content, mode=0o644):
+    full = os.path.join(root, path.lstrip("/"))
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as fh:
+        fh.write(textwrap.dedent(content).lstrip("\n"))
+    os.chmod(full, mode)
+
+
+@pytest.fixture
+def debian_root(tmp_path):
+    root = str(tmp_path)
+    write(root, "/etc/os-release", '''
+        PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+        NAME="Debian GNU/Linux"
+        VERSION_ID="12"
+        VERSION_CODENAME=bookworm
+        ID=debian
+    ''')
+    write(root, "/var/lib/dpkg/status", '''
+        Package: libssl3
+        Status: install ok installed
+        Architecture: amd64
+        Source: openssl
+        Version: 3.0.15-1~deb12u1
+        Description: Secure Sockets Layer toolkit
+         multi-line description
+
+        Package: libc-bin
+        Status: install ok installed
+        Architecture: amd64
+        Source: glibc (2.36-9+deb12u8)
+        Version: 2.36-9+deb12u8+b1
+
+        Package: old-removed
+        Status: deinstall ok config-files
+        Architecture: amd64
+        Version: 1.0
+    ''')
+    write(root, "/etc/crontab", '''
+        SHELL=/bin/sh
+        # m h dom mon dow user  command
+        17 *    * * *   root    cd / && run-parts --report /etc/cron.hourly
+    ''')
+    write(root, "/etc/cron.d/certbot", "0 */12 * * * root certbot -q renew\n@reboot root /usr/local/bin/boot.sh\n")
+    write(root, "/var/spool/cron/crontabs/www-data", "MAILTO=x@example.org\n*/5 * * * * php /var/www/cron.php\n")
+    write(root, "/etc/cron.daily/logrotate", "#!/bin/sh\n", mode=0o755)
+    write(root, "/etc/cron.daily/.placeholder", "", mode=0o644)
+    return root
+
+
+def test_os_release(debian_root):
+    facts = agent.parse_os_release(debian_root)
+    assert facts["os_id"] == "debian"
+    assert facts["os_version_id"] == "12"
+    assert facts["os_codename"] == "bookworm"
+
+
+def test_dpkg(debian_root):
+    pkgs = {p["name"]: p for p in agent.packages_dpkg(debian_root)}
+    assert set(pkgs) == {"libssl3", "libc-bin"}
+    assert pkgs["libssl3"]["source_name"] == "openssl"
+    assert pkgs["libssl3"]["source_version"] == "3.0.15-1~deb12u1"
+    assert pkgs["libc-bin"]["source_name"] == "glibc"
+    assert pkgs["libc-bin"]["source_version"] == "2.36-9+deb12u8"
+    assert pkgs["libc-bin"]["version"] == "2.36-9+deb12u8+b1"
+
+
+def test_cron(debian_root):
+    jobs = agent.collect_cron(debian_root)
+    by_source = {(j["source"], j["schedule"]): j for j in jobs}
+    assert by_source[("/etc/crontab", "17 * * * *")]["user"] == "root"
+    assert by_source[("/etc/cron.d/certbot", "0 */12 * * *")]["command"] == "certbot -q renew"
+    assert by_source[("/etc/cron.d/certbot", "@reboot")]["command"] == "/usr/local/bin/boot.sh"
+    www = by_source[("crontab:www-data", "*/5 * * * *")]
+    assert www["user"] == "www-data" and www["command"] == "php /var/www/cron.php"
+    assert ("/etc/cron.daily/logrotate", "@daily") in by_source
+    assert len(jobs) == 5  # env lines, comments and dotfiles skipped
+
+
+def test_apk(tmp_path):
+    root = str(tmp_path)
+    write(root, "/lib/apk/db/installed", '''
+        C:Q1abc=
+        P:libcrypto3
+        V:3.3.2-r0
+        A:x86_64
+        o:openssl
+        m:Natanael Copa <ncopa@alpinelinux.org>
+        t:1725534848
+
+        P:musl
+        V:1.2.5-r0
+        A:x86_64
+        o:musl
+    ''')
+    pkgs = {p["name"]: p for p in agent.collect_packages(root)}
+    assert pkgs["libcrypto3"]["source_name"] == "openssl"
+    assert pkgs["libcrypto3"]["installed_at"].startswith("2024-09-05")
+    assert pkgs["musl"]["version"] == "1.2.5-r0"
+
+
+def test_pacman(tmp_path):
+    root = str(tmp_path)
+    write(root, "/var/lib/pacman/local/openssl-3.4.0-1/desc", '''
+        %NAME%
+        openssl
+
+        %VERSION%
+        3.4.0-1
+
+        %BASE%
+        openssl
+
+        %ARCH%
+        x86_64
+
+        %INSTALLDATE%
+        1730000000
+    ''')
+    pkgs = agent.collect_packages(root)
+    assert pkgs == [{
+        "manager": "pacman", "name": "openssl", "version": "3.4.0-1", "arch": "x86_64",
+        "source_name": "openssl", "source_version": "3.4.0-1", "origin": None,
+        "installed_at": "2024-10-27T03:33:20+00:00",
+    }]
+
+
+def test_rpm_output():
+    out = (
+        "openssl-libs\t1:3.2.2-9.el10\tx86_64\topenssl-3.2.2-9.el10.src.rpm\tRocky Enterprise Software Foundation\t1730000000\n"
+        "gpg-pubkey\t5a6340b3-6229229e\t(none)\t(none)\t(none)\t1730000000\n"
+        "tzdata\t2024a-1.el10\tnoarch\ttzdata-2024a-1.el10.src.rpm\t(none)\t1730000000\n"
+    )
+    pkgs = {p["name"]: p for p in agent.parse_rpm_output(out)}
+    assert set(pkgs) == {"openssl-libs", "tzdata"}
+    assert pkgs["openssl-libs"]["version"] == "1:3.2.2-9.el10"
+    assert pkgs["openssl-libs"]["source_name"] == "openssl"
+    assert pkgs["openssl-libs"]["source_version"] == "3.2.2-9.el10"
+    assert pkgs["tzdata"]["origin"] is None
+
+
+def test_no_package_db(tmp_path):
+    assert agent.collect_packages(str(tmp_path)) == []
+
+
+def test_stopped_container_report_matches_server_schema():
+    inspect = {
+        "Id": "abc123", "Name": "/web", "Image": "sha256:111",
+        "Config": {"Image": "nginx:1.27", "Hostname": "web"},
+        "State": {"Status": "exited", "Running": False, "Pid": 0},
+        "NetworkSettings": {
+            "Networks": {"bridge": {"IPAddress": "", "IPPrefixLen": 0, "MacAddress": ""}},
+            "Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}, {"HostIp": "::", "HostPort": "8080"}],
+                      "443/tcp": None},
+        },
+    }
+    rep = agent._container_inventory(inspect, agent.Runtime("docker", ["docker"], rootless=False))
+    assert rep["name"] == "web" and rep["state"] == "exited" and rep["image"] == "nginx:1.27"
+    # stopped: packages/interfaces not collected -> server keeps the last known values
+    assert "packages" not in rep and "interfaces" not in rep
+    assert sorted((p["port"], p["published_port"]) for p in rep["ports"]) == [(80, 8080), (443, None)]
+    parsed = ContainerReport.model_validate(rep)
+    assert parsed.packages is None
+
+
+def test_split_addr():
+    assert agent._split_addr("0.0.0.0:22") == ("0.0.0.0", "22")
+    assert agent._split_addr("[::]:443") == ("::", "443")
+    assert agent._split_addr("127.0.0.53%lo:53") == ("127.0.0.53", "53")
+    assert agent._split_addr("[fe80::1%eth0]:546") == ("fe80::1", "546")
+    assert agent._split_addr("*:5353") == ("*", "5353")
