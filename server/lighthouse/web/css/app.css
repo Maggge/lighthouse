@@ -296,3 +296,54 @@ dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .results { grid-template-columns: 1fr; }
   .page { padding: 12px; }
 }
+
+/* ---------------------------------------------------------------- dialogs */
+dialog.modal {
+  width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 32px);
+  padding: 0; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface); color: var(--fg); box-shadow: 0 20px 60px rgb(0 0 0 / 30%);
+}
+dialog.modal[open] { display: flex; flex-direction: column; }
+dialog.modal::backdrop { background: rgb(10 12 16 / 45%); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+.modal-head h2 { margin: 0; font-size: 17px; }
+.modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; overflow: auto; }
+.modal-foot { display: flex; align-items: center; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.modal-foot .spacer { flex: 1; }
+button.icon { min-height: 30px; padding: 4px 9px; }
+.field.inline { flex-direction: row; align-items: center; gap: 8px; }
+.cmd-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.cmd {
+  display: flex; align-items: flex-start; gap: 8px; padding: 10px 10px 10px 12px;
+  background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 8px;
+}
+.cmd code { flex: 1; min-width: 0; font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; user-select: all; cursor: text; padding-top: 4px; }
+.cmd.revoked code { text-decoration: line-through; opacity: .6; }
+.cmd .copy { flex: none; min-width: 96px; justify-content: center; }
+details summary { cursor: pointer; }
+details ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.enroll-status h3 { margin-bottom: 6px; }
+.enroll-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 8px; }
+.enroll-list li { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; }
+.enroll-list li + li { border-top: 1px solid var(--border); }
+.enroll-list .grow { flex: 1; min-width: 0; }
+.enroll-list .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.enroll-list li.done { animation: arrive .6s ease-out; }
+.enroll-list .state {
+  flex: none; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 700; margin-top: 1px;
+}
+.enroll-list .state.ok { background: var(--ok-soft); color: var(--ok); }
+.enroll-list .state.warn { background: var(--warn-soft); color: var(--warn); }
+.spinner {
+  flex: none; width: 18px; height: 18px; margin: 2px 1px 0; border-radius: 50%;
+  border: 2px solid var(--border-strong); border-top-color: var(--accent); animation: spin .9s linear infinite;
+}
+.pulse { flex: none; width: 10px; height: 10px; margin: 5px; border-radius: 50%; background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.1); } }
+@keyframes arrive { from { background: var(--ok-soft); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner, .pulse, .enroll-list li.done { animation: none; }
+}
+.head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-AGENT_VERSION = "0.1.0"
+AGENT_VERSION = "0.2.0"
 DEFAULT_CONFIG = "/etc/lighthouse/agent.conf"
 
 log = logging.getLogger("lighthouse-agent")
@@ -943,6 +943,9 @@ def save_token(path, token):
         fh.write(token + "\n")
 
 
+INSTALL_TOKEN_PREFIX = "lhe_"
+
+
 def register(client, cfg, facts):
     if not cfg["enrollment_key"]:
         raise RuntimeError("no token and no enrollment_key configured")
@@ -951,6 +954,11 @@ def register(client, cfg, facts):
     status, body = client.post("/api/v1/agent/register",
                                {"machine_id": facts["machine_id"], "hostname": facts.get("hostname")},
                                {"X-Enrollment-Key": cfg["enrollment_key"]})
+    if status == 409:
+        raise RuntimeError("this host is already registered in Lighthouse, but its token is missing here. "
+                           "Revoke the host's token in Lighthouse (host page > Token sperren), then run again.")
+    if status == 401:
+        raise RuntimeError("registration rejected: enrollment key / install token invalid or expired")
     if status != 201:
         raise RuntimeError("registration failed ({}): {}".format(status, body))
     save_token(cfg["token_file"], body["token"])
@@ -994,6 +1002,21 @@ def main(argv=None):
     })
     scan_containers = cfg.getboolean("scan_containers") and not args.no_containers
 
+    client = token = None
+    if not args.dry_run:
+        if not cfg["server_url"]:
+            log.error("server_url not configured (%s or --server)", args.config)
+            return 2
+        client = Client(cfg)
+        token = None if args.reregister else load_token(cfg["token_file"])
+        if token is None:
+            # register before the (slow) collection, so the host shows up in Lighthouse right away
+            try:
+                token = register(client, cfg, collect_host_facts())
+            except RuntimeError as exc:
+                log.error("%s", exc)
+                return 3
+
     report = build_report(cfg, scan_containers)
     log.info("collected %d packages, %d services, %d containers in %d ms (errors: %s)",
              len(report["packages"] or []), len(report["services"] or []),
@@ -1006,16 +1029,11 @@ def main(argv=None):
         json.dump(report, sys.stdout, indent=2)
         sys.stdout.write("\n")
         return 0
-    if not cfg["server_url"]:
-        log.error("server_url not configured (%s or --server)", args.config)
-        return 2
-
-    client = Client(cfg)
-    token = None if args.reregister else load_token(cfg["token_file"])
-    if token is None:
-        token = register(client, cfg, report["host"])
-
-    status, body = client.post("/api/v1/agent/scan", report, {"Authorization": "Bearer " + token})
+    headers = {"Authorization": "Bearer " + token}
+    if cfg["enrollment_key"].startswith(INSTALL_TOKEN_PREFIX):
+        # installer re-run on a registered host: lets the "Host hinzufügen" dialog show it
+        headers["X-Enrollment-Key"] = cfg["enrollment_key"]
+    status, body = client.post("/api/v1/agent/scan", report, headers)
     if status == 401:
         log.error("token rejected (revoked?). Run with --reregister after the admin allowed it.")
         return 3

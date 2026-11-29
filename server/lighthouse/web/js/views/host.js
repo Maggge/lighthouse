@@ -1,7 +1,7 @@
 // Detail page of one host or container: facts, containers and inventory tabs.
 
-import { api } from "../api.js";
-import { href, route } from "../router.js";
+import { api, isAdmin, send } from "../api.js";
+import { go, href, route } from "../router.js";
 import { ago, fmtDate, fmtNumber, hostTitle, KindBadge, OsBadge, Pager, stateClass } from "../util.js";
 
 const TABS = [
@@ -212,8 +212,16 @@ export default {
               <span v-if="host.token_revoked" class="badge warn">Token gesperrt</span>
             </div>
           </div>
-          <a class="btn" href="#/map">← Nodemap</a>
+          <div class="head-actions">
+            <template v-if="admin && host.kind === 'host'">
+              <button v-if="!host.token_revoked" @click="revokeToken" :disabled="busy"
+                      title="Der Agent kann danach nicht mehr senden, bis er sich neu registriert (Installationsbefehl erneut ausführen)">Agent-Token sperren</button>
+              <button class="danger" @click="deleteHost" :disabled="busy">Host löschen</button>
+            </template>
+            <a class="btn" href="#/map">← Nodemap</a>
+          </div>
         </div>
+        <div v-if="notice" class="notice">{{ notice }}</div>
 
         <div class="facts" style="margin-bottom:16px">
           <div class="card card-body">
@@ -277,12 +285,13 @@ export default {
       </template>
     </div>`,
   data() {
-    return { host: null, parent: null, error: null, tabs: TABS };
+    return { host: null, parent: null, error: null, notice: null, busy: false, tabs: TABS };
   },
   computed: {
     activeTab() { return TABS.some((t) => t.key === route.query.tab) ? route.query.tab : "packages"; },
     currentTab() { return TABS.find((t) => t.key === this.activeTab); },
     activeContainers() { return (this.host?.containers || []).filter((c) => c.is_active); },
+    admin() { return isAdmin(); },
   },
   async created() {
     try {
@@ -301,6 +310,33 @@ export default {
     hostHref(id) { return href(`/hosts/${id}`); },
     short(id) { return id ? id.replace(/^sha256:/, "").slice(0, 12) : "–"; },
     count(t) { return this.host?.counts && t.key in this.host.counts ? this.host.counts[t.key] : null; },
+    async revokeToken() {
+      if (!confirm(`Agent-Token von ${this.host.hostname} sperren?\n\nDer Agent kann danach keine Scans mehr senden. `
+        + "Zum Neu-Registrieren auf dem Host den Befehl aus „Host hinzufügen“ erneut ausführen.")) return;
+      this.busy = true;
+      this.error = null;
+      try {
+        const updated = await send("POST", `/hosts/${this.host.id}/revoke-token`);
+        this.host = { ...this.host, token_revoked: updated.token_revoked };
+        this.notice = "Token gesperrt. Der Host kann sich jetzt mit dem Installationsbefehl neu registrieren.";
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.busy = false;
+      }
+    },
+    async deleteHost() {
+      if (!confirm(`${this.host.hostname} mit allen Containern, Inventar und Historie endgültig löschen?\n\n`
+        + "Läuft der Agent dort noch, schlägt sein nächster Scan fehl, bis er neu installiert wird.")) return;
+      this.busy = true;
+      try {
+        await send("DELETE", `/hosts/${this.host.id}`);
+        go("/hosts");
+      } catch (e) {
+        this.error = e.message;
+        this.busy = false;
+      }
+    },
     selectTab(key) {
       // keep the tab in the URL without re-creating the page
       history.replaceState(null, "", href(`/hosts/${this.host.id}`, { tab: key }));

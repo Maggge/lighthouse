@@ -9,7 +9,7 @@ from sqlmodel import Session, select
 
 from .config import get_settings
 from .db import get_session
-from .models import AuthSource, Host, HostKind, Role, User
+from .models import AuthSource, EnrollmentToken, Host, HostKind, Role, User, as_utc, utcnow
 from .services import auth
 
 bearer = HTTPBearer(auto_error=False)
@@ -28,9 +28,39 @@ def _unauthorized(detail: str = "Invalid or missing token") -> HTTPException:
     return HTTPException(status.HTTP_401_UNAUTHORIZED, detail, headers={"WWW-Authenticate": "Bearer"})
 
 
-def require_enrollment_key(x_enrollment_key: Annotated[str | None, Header()] = None) -> None:
-    if not x_enrollment_key or not hmac.compare_digest(x_enrollment_key, get_settings().enrollment_key):
-        raise _unauthorized("Invalid enrollment key")
+INSTALL_TOKEN_PREFIX = "lhe_"
+
+
+def new_install_token() -> str:
+    return INSTALL_TOKEN_PREFIX + secrets.token_urlsafe(24)
+
+
+def find_install_token(session: Session, key: str | None) -> EnrollmentToken | None:
+    """Valid (not expired, not revoked) install token for this key, else None."""
+    if not key or not key.startswith(INSTALL_TOKEN_PREFIX):
+        return None
+    token = session.exec(select(EnrollmentToken).where(EnrollmentToken.token_hash == hash_token(key))).first()
+    if token is None or token.revoked or as_utc(token.expires_at) <= utcnow():
+        return None
+    return token
+
+
+def enrollment_auth(
+    session: SessionDep, x_enrollment_key: Annotated[str | None, Header()] = None
+) -> EnrollmentToken | None:
+    """Accepts the global LIGHTHOUSE_ENROLLMENT_KEY (returns None) or an install token."""
+    if not x_enrollment_key:
+        raise _unauthorized("Enrollment key missing")
+    global_key = get_settings().enrollment_key
+    if global_key and hmac.compare_digest(x_enrollment_key, global_key):
+        return None
+    token = find_install_token(session, x_enrollment_key)
+    if token is None:
+        raise _unauthorized("Invalid or expired enrollment key")
+    return token
+
+
+EnrollmentDep = Annotated[EnrollmentToken | None, Depends(enrollment_auth)]
 
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}

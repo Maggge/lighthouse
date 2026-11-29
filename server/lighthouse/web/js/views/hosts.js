@@ -1,11 +1,12 @@
 // Host and container list with filters.
 
-import { api } from "../api.js";
+import { api, isAdmin } from "../api.js";
+import AddHostDialog from "./add-host-dialog.js";
 import { go, href, route } from "../router.js";
 import { ago, hostTitle, KindBadge, OsBadge, stateClass } from "../util.js";
 
 export default {
-  components: { OsBadge, KindBadge },
+  components: { OsBadge, KindBadge, AddHostDialog },
   template: `
     <div class="page">
       <div class="page-head">
@@ -13,7 +14,9 @@ export default {
           <h1>Hosts &amp; Container</h1>
           <div class="muted" v-if="rows">{{ rows.length }}{{ rows.length >= limit ? '+' : '' }} Einträge</div>
         </div>
+        <button v-if="admin" class="primary" @click="$refs.addHost.open()">Host hinzufügen</button>
       </div>
+      <AddHostDialog v-if="admin" ref="addHost" @enrolled="load" />
       <form class="card card-body toolbar" style="margin-bottom:16px" @submit.prevent="apply">
         <label class="field" style="flex:1; min-width:200px">
           <span>Name, FQDN oder Image</span>
@@ -39,7 +42,7 @@ export default {
       </form>
 
       <div v-if="error" class="error">{{ error }}</div>
-      <div v-if="loading" class="loading">Lade …</div>
+      <div v-if="loading && !rows" class="loading">Lade …</div>
       <div v-else-if="rows" class="card">
         <div v-if="!rows.length" class="empty">Keine Einträge.</div>
         <div v-else class="table-wrap">
@@ -72,6 +75,9 @@ export default {
     </div>`,
   data() {
     return { form: this.formFromRoute(), rows: null, parents: {}, osList: [], loading: false, error: null, limit: 1000 };
+  },
+  computed: {
+    admin() { return isAdmin(); },
   },
   created() {
     this.$watch(() => JSON.stringify(route.query), () => { this.form = this.formFromRoute(); this.load(); });

@@ -12,7 +12,7 @@ ein Dashboard und einen CVE-Tracker.
 
 ```bash
 uv sync --all-extras                 # inkl. pymysql für MariaDB
-cp .env.example .env                 # Enrollment-Key setzen!
+cp .env.example .env
 uv run alembic upgrade head
 uv run lighthouse-admin create-user <name>    # erster Admin, fragt nach dem Passwort
 uv run uvicorn lighthouse.main:app --host 0.0.0.0 --port 8000
@@ -25,7 +25,8 @@ Konfiguration über Umgebungsvariablen oder `.env`:
 | Variable | Bedeutung |
 |---|---|
 | `LIGHTHOUSE_DATABASE_URL` | `sqlite:///./lighthouse.db` oder `mysql+pymysql://user:pw@host/lighthouse?charset=utf8mb4` |
-| `LIGHTHOUSE_ENROLLMENT_KEY` | Gemeinsamer Schlüssel, mit dem sich Agents einmalig registrieren |
+| `LIGHTHOUSE_ENROLLMENT_KEY` | Optional: gemeinsamer Schlüssel für die Registrierung per Automatisierung (Ansible …); leer = aus |
+| `LIGHTHOUSE_PUBLIC_URL` | Adresse, unter der Agents den Server erreichen (für den Installationsbefehl); leer = aus der Anfrage |
 | `LIGHTHOUSE_ADMIN_TOKEN` | Optional: Bearer-Token mit Admin-Rechten für Skripte/curl (leer = aus) |
 | `LIGHTHOUSE_SESSION_IDLE_MINUTES` / `_SESSION_MAX_HOURS` | Abmeldung nach Inaktivität (480 min) bzw. spätestens nach 168 h |
 | `LIGHTHOUSE_COOKIE_SECURE` | `Secure`-Flag des Sitzungs-Cookies; Standard: nur bei Aufruf über https |
@@ -53,7 +54,10 @@ Microsoft, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung).
   Ports. `openssl <3.0.15` springt direkt zur Paketsuche mit Versionsbereich.
 - **Pakete:** Installationen eines Pakets über alle Systeme mit Versionsverteilung.
 - **Hosts:** Liste mit Filtern (Typ, OS, Name/Image) und Detailseite mit Paketen, Diensten, Ports,
-  Adressen, Interfaces, Cronjobs, Einstellungen, Historie und Scans.
+  Adressen, Interfaces, Cronjobs, Einstellungen, Historie und Scans. Admins können dort das Agent-Token
+  sperren oder den Host löschen.
+- **Host hinzufügen** (Hosts-Seite, nur Admins): Installationsbefehl kopieren, Registrierung live
+  verfolgen, siehe [Agent](#agent).
 - **Benutzer** (nur Admins): Benutzer anlegen, Rolle ändern, deaktivieren, Passwort zurücksetzen,
   überall abmelden. **Mein Konto** (Klick auf den Namen): eigenes Passwort ändern.
 
@@ -123,11 +127,37 @@ die Signaturschlüssel des Tenants geprüft, außerdem Aussteller, Audience, Abl
 
 ## Agent
 
+Im Webinterface unter *Hosts → Host hinzufügen* den Befehl kopieren und auf dem neuen Host ausführen:
+
 ```bash
-sudo agent/install.sh https://lighthouse.example.org <ENROLLMENT_KEY>
-sudo systemctl start lighthouse-agent        # sofort scannen
+curl -fsSL https://lighthouse.example.org/api/v1/agent/install.sh | sudo sh -s -- lhe_…
+```
+
+- **Was der Befehl macht:** Er installiert den Agent nach `/usr/local/lib/lighthouse`, legt
+  `/etc/lighthouse/agent.conf` an und richtet einen täglichen systemd-Timer ein (ohne systemd:
+  `/etc/cron.daily` bzw. `/etc/periodic/daily` auf Alpine). Danach registriert sich der Host und
+  startet den ersten Scan.
+- **Live-Status:** Der Dialog zeigt, sobald sich der Host registriert und der erste Scan angekommen ist.
+- **Das Token `lhe_…`:** Es gilt 1 Stunde bis 7 Tage für beliebig viele Hosts und lässt sich im Dialog
+  sperren. Nach der Registrierung entfernt der Installer es aus der Config, ab dann meldet sich der Host
+  mit seinem eigenen Token an.
+- **Erneut ausführen:** Ohne Token (`… | sudo sh -s --`) wird nur der Agent aktualisiert, Config und
+  Registrierung bleiben.
+- **Host schon registriert, Token verloren** (z. B. neu aufgesetzt mit derselben machine-id): Der Dialog
+  zeigt das an. Mit *Altes Token sperren* und erneutem Ausführen wird der Host neu registriert.
+- Getestet mit frischen Containern von Debian 12, Alpine 3.20 und Rocky 9. Voraussetzung ist `python3` ≥ 3.6.
+- `LIGHTHOUSE_PUBLIC_URL` setzen, wenn der Server hinter einem Reverse-Proxy läuft. Sonst steht im Befehl
+  die Adresse, unter der der Browser den Server aufruft.
+
+Sofort scannen und Log ansehen:
+
+```bash
+sudo systemctl start lighthouse-agent
 journalctl -u lighthouse-agent -n 20
 ```
+
+Automatisiert (Ansible o. Ä.) mit dem globalen `LIGHTHOUSE_ENROLLMENT_KEY` statt eines Tokens aus dem Dialog:
+`… | sudo sh -s -- <ENROLLMENT_KEY>` oder aus dem Repo `sudo agent/install.sh <server> <ENROLLMENT_KEY>`.
 
 Ohne Installation testen:
 
@@ -138,7 +168,7 @@ python3 agent/lighthouse_agent.py -c ./agent.conf             # eigene Config mi
 
 Ablauf:
 
-1. Beim ersten Lauf registriert sich der Agent mit `enrollment_key` und `/etc/machine-id`.
+1. Beim ersten Lauf registriert sich der Agent mit `enrollment_key` (Install-Token oder globaler Key) und `/etc/machine-id`.
    Er erhält ein Token pro Host und speichert es in `/var/lib/lighthouse/token` (Rechte 0600).
 2. Danach sendet er bei jedem Scan den kompletten Report (gzip) an `POST /api/v1/agent/scan`.
 3. Wird das Token gesperrt (`POST /api/v1/hosts/{id}/revoke-token`), schlägt der Scan mit 401 fehl.
@@ -170,6 +200,7 @@ neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abscha
 | `scan` | Ein Eintrag pro empfangenem Report (Dauer, Fehler, Anzahl Änderungen) |
 | `change_event` | **Historie**: `added` / `changed` / `removed` pro Element mit Zeitstempel |
 | `app_user`, `user_session` | Benutzer (lokal/Entra, Rolle) und Browser-Sitzungen |
+| `enrollment_token`, `enrollment_host` | Install-Tokens aus „Host hinzufügen“ und welche Hosts sie verwendet haben |
 
 ### Historie
 
@@ -213,6 +244,8 @@ Cookie brauchen zusätzlich den Header `X-Requested-With: lighthouse` (CSRF-Schu
 | `POST /api/v1/hosts/{id}/revoke-token`, `DELETE /api/v1/hosts/{id}` | Verwaltung (Admin) |
 | `POST /api/v1/auth/login`, `/logout`, `GET /api/v1/auth/me`, `POST /api/v1/auth/password` | Anmeldung |
 | `GET/POST /api/v1/users`, `PATCH/DELETE /api/v1/users/{id}`, `DELETE /api/v1/users/{id}/sessions` | Benutzer (Admin) |
+| `POST /api/v1/enrollment-tokens`, `GET`/`DELETE /api/v1/enrollment-tokens/{id}` | Install-Tokens und Registrierungsstatus (Admin) |
+| `GET /api/v1/agent/install.sh`, `GET /api/v1/agent/lighthouse_agent.py` | Installer und Agent (öffentlich, ohne Geheimnisse) |
 
 ### Versionsbereiche
 

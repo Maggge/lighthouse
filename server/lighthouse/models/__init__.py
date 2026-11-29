@@ -1,6 +1,7 @@
 """All table models. Importing this module registers them in SQLModel.metadata."""
 
 from .base import as_utc, utcnow
+from .enrollment import EnrollmentHost, EnrollmentToken
 from .history import ChangeAction, ChangeEvent, EntityType, Scan
 from .host import Host, HostKind
 from .network import IpAddress, NetworkInterface, Port, Subnet
@@ -12,6 +13,8 @@ __all__ = [
     "ChangeAction",
     "ChangeEvent",
     "CronJob",
+    "EnrollmentHost",
+    "EnrollmentToken",
     "EntityType",
     "Host",
     "HostKind",

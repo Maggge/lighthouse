@@ -6,7 +6,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import models  # noqa: F401  (registers tables)
-from .api import agent, auth, hosts, inventory, overview, users
+from .api import agent, auth, enrollment, hosts, inventory, overview, users
 
 WEB_DIR = Path(__file__).parent / "web"
 
@@ -22,6 +22,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.include_router(agent.router)
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(enrollment.router)
 app.include_router(hosts.router)
 app.include_router(inventory.router)
 app.include_router(overview.router)

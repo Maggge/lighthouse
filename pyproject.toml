@@ -34,6 +34,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["server/lighthouse"]
 
+# the server hands out the agent (install.sh); ship it inside the package
+[tool.hatch.build.targets.wheel.force-include]
+"agent" = "lighthouse/_agent"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["server", "agent"]

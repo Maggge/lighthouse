@@ -2,13 +2,15 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlmodel import select
 
-from ..models import Host, HostKind, utcnow
+from ..models import EnrollmentHost, EnrollmentToken, Host, HostKind, utcnow
 from ..schemas.report import ScanReport
-from ..security import AgentHostDep, SessionDep, hash_token, new_token, require_enrollment_key
+from ..security import AgentHostDep, EnrollmentDep, SessionDep, find_install_token, hash_token, new_token
+from ..services import installer
 from ..services.ingest import ingest_report
 from .gzip_route import GzipRoute
 
@@ -36,12 +38,18 @@ class ScanResponse(BaseModel):
     "/register",
     response_model=RegisterResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_enrollment_key)],
 )
-def register(body: RegisterRequest, session: SessionDep) -> RegisterResponse:
-    """Register a host by its machine-id. Returns the per-host token exactly once."""
+def register(body: RegisterRequest, session: SessionDep, install_token: EnrollmentDep) -> RegisterResponse:
+    """Register a host by its machine-id. Returns the per-host token exactly once.
+
+    X-Enrollment-Key is the global enrollment key or an install token from the web UI."""
     host = session.exec(select(Host).where(Host.machine_id == body.machine_id)).first()
     if host is not None and host.token_hash and not host.token_revoked:
+        if install_token is not None:  # shown in the "Host hinzufügen" dialog
+            install_token.rejected_host_id = host.id
+            install_token.rejected_at = utcnow()
+            session.add(install_token)
+            session.commit()
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "Host already registered. Revoke its token via the admin API to re-register.",
@@ -54,17 +62,64 @@ def register(body: RegisterRequest, session: SessionDep) -> RegisterResponse:
     host.token_hash = hash_token(token)
     host.token_created_at = utcnow()
     host.token_revoked = False
+    session.flush()
+    if install_token is not None:
+        install_token.use_count += 1
+        if install_token.rejected_host_id == host.id:  # earlier conflict is resolved now
+            install_token.rejected_host_id = install_token.rejected_at = None
+        _link(session, install_token, host, registered=True)
     session.commit()
     session.refresh(host)
     return RegisterResponse(host_id=host.id, token=token)
 
 
+def _link(session, token: EnrollmentToken, host: Host, registered: bool) -> None:
+    """Remember that the host used the install token (shown in the "Host hinzufügen" dialog)."""
+    link = session.exec(
+        select(EnrollmentHost).where(EnrollmentHost.token_id == token.id, EnrollmentHost.host_id == host.id)
+    ).first()
+    if link is None:
+        session.add(EnrollmentHost(token_id=token.id, host_id=host.id, registered=registered))
+    elif registered and not link.registered:
+        link.registered = True
+        session.add(link)
+    token.last_used_at = utcnow()
+    session.add(token)
+
+
 @router.post("/scan", response_model=ScanResponse)
-def submit_scan(report: ScanReport, host: AgentHostDep, session: SessionDep) -> ScanResponse:
+def submit_scan(
+    report: ScanReport,
+    host: AgentHostDep,
+    session: SessionDep,
+    x_enrollment_key: Annotated[str | None, Header()] = None,
+) -> ScanResponse:
     if report.host.machine_id and report.host.machine_id != host.machine_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "machine_id does not match the token's host")
     # Serialize concurrent scans of the same host (row lock on MariaDB, no-op on SQLite).
     host = session.exec(select(Host).where(Host.id == host.id).with_for_update()).one()
+    # Installer re-run on an already registered host: link it to the install token so the
+    # "Host hinzufügen" dialog shows it too.
+    install_token = find_install_token(session, x_enrollment_key)
+    if install_token is not None:
+        _link(session, install_token, host, registered=False)
     scan, summary = ingest_report(session, host, report)
     session.commit()
     return ScanResponse(scan_id=scan.id, host_id=host.id, change_count=scan.change_count, changes=summary)
+
+
+@router.get("/install.sh", response_class=PlainTextResponse, include_in_schema=True)
+def install_script(request: Request) -> PlainTextResponse:
+    """Installer for the agent (public). Usage on the new host:
+
+        curl -fsSL <server>/api/v1/agent/install.sh | sudo sh -s -- <INSTALL_TOKEN>
+
+    Without a token it only installs/updates the agent (already registered hosts)."""
+    return PlainTextResponse(installer.render_install_script(installer.server_url(request)),
+                             media_type="text/x-shellscript")
+
+
+@router.get("/lighthouse_agent.py", response_class=PlainTextResponse)
+def agent_source() -> PlainTextResponse:
+    """The agent itself (public, no secrets inside)."""
+    return PlainTextResponse(installer.agent_file("lighthouse_agent.py"), media_type="text/x-python")

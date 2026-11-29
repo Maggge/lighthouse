@@ -8,8 +8,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LIGHTHOUSE_", env_file=".env", extra="ignore")
 
     database_url: str = "sqlite:///./lighthouse.db"
-    # Shared secret agents use once to register and obtain their per-host token.
-    enrollment_key: str = "change-me-enrollment"
+    # Shared secret agents use once to register and obtain their per-host token (for automation,
+    # e.g. Ansible). Empty = disabled; the web UI creates short-lived install tokens instead.
+    enrollment_key: str = ""
     # Optional bearer token with admin rights for scripts (curl, CVE importer). Empty = disabled.
     admin_token: str = ""
     # Max. decompressed request body size for scan uploads.
