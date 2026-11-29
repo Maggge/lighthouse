@@ -1,17 +1,22 @@
 // Node map: subnets, hosts and containers as a graph (Cytoscape.js).
 
 import cytoscape from "cytoscape";
-import { api } from "../api.js";
+import { api, isAdmin } from "../api.js";
+import { Icon, iconUri } from "../icons.js";
 import { href } from "../router.js";
 import { ago, OsBadge, osColor, plural, stateClass } from "../util.js";
 
 const SETTINGS_KEY = "lighthouse.map";
+// legend starts collapsed on phones, where it would cover a good part of the map
+const DEFAULTS = { containers: true, ipv6: false, layout: "cose", legend: window.innerWidth > 700 };
+const LAYOUTS = { cose: "Kräfte", concentric: "Ringe", breadthfirst: "Baum" };
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function loadSettings() {
   try {
-    return { containers: true, ipv6: false, layout: "cose", ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") };
+    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") };
   } catch {
-    return { containers: true, ipv6: false, layout: "cose" };
+    return { ...DEFAULTS };
   }
 }
 
@@ -20,183 +25,311 @@ function cssVar(name) {
 }
 
 function graphStyle() {
-  const fg = cssVar("--fg");
-  const bg = cssVar("--bg");
-  const muted = cssVar("--muted");
-  const accent = cssVar("--accent");
-  const mono = cssVar("--mono");
-  const sans = cssVar("--sans");
+  const v = {
+    fg: cssVar("--fg"), muted: cssVar("--muted"), accent: cssVar("--accent"), surface: cssVar("--surface"),
+    border: cssVar("--border"), edge: cssVar("--map-edge"), subnet: cssVar("--map-subnet"),
+    subnetBorder: cssVar("--map-subnet-border"), mono: cssVar("--mono"), sans: cssVar("--sans"),
+  };
+  // label "chips" below the nodes
+  const chip = {
+    "text-background-color": v.surface,
+    "text-background-opacity": 0.92,
+    "text-background-padding": 3,
+    "text-background-shape": "round-rectangle",
+    "text-border-width": 1,
+    "text-border-color": v.border,
+    "text-border-opacity": 1,
+  };
   return [
     {
       selector: "node",
       style: {
         label: "data(label)",
-        "font-family": sans,
+        "font-family": v.sans,
         "font-size": 11,
-        color: fg,
+        color: v.fg,
         "text-valign": "bottom",
-        "text-margin-y": 4,
-        "text-outline-width": 2.5,
-        "text-outline-color": bg,
-        "background-color": "data(color)",
-        width: 30,
-        height: 30,
+        "text-margin-y": 7,
+        "min-zoomed-font-size": 6,
+        ...chip,
+        "background-color": v.surface,
+        "background-fit": "none",
+        "background-clip": "none",
+        "border-color": "data(color)",
         "overlay-opacity": 0,
+        "transition-property": "opacity, border-width, underlay-opacity, underlay-padding",
+        "transition-duration": 180,
       },
     },
-    { selector: "node[type='host']", style: { width: 36, height: 36, "font-size": 12, "font-weight": 600 } },
-    { selector: "node[type='container']", style: { shape: "round-rectangle", width: 20, height: 20, "font-size": 10 } },
+    {
+      selector: "node[type='host']",
+      style: {
+        shape: "ellipse",
+        width: 46,
+        height: 46,
+        "border-width": 2.5,
+        "background-image": (n) => iconUri("server", n.data("color")),
+        "background-width": 22,
+        "background-height": 22,
+        "font-size": 12,
+        "font-weight": 600,
+        "underlay-color": "data(color)",
+        "underlay-opacity": 0.16,
+        "underlay-padding": 6,
+        "underlay-shape": "ellipse",
+      },
+    },
+    {
+      selector: "node[type='container']",
+      style: {
+        shape: "round-rectangle",
+        "corner-radius": 8,
+        width: 30,
+        height: 30,
+        "border-width": 1.5,
+        "background-image": (n) => iconUri("container", n.data("color")),
+        "background-width": 16,
+        "background-height": 16,
+        "font-size": 10,
+        "text-margin-y": 5,
+      },
+    },
     {
       selector: "node[type='container'][state != 'running']",
-      style: { "background-opacity": 0.3, "border-width": 1.5, "border-style": "dashed", "border-color": "data(color)" },
+      style: { "border-style": "dashed", opacity: 0.6 },
     },
     {
       selector: "node[type='subnet']",
       style: {
         shape: "round-rectangle",
+        "corner-radius": 15,
         width: "data(w)",
-        height: 24,
+        height: 30,
+        label: "data(label)",
         "text-valign": "center",
         "text-margin-y": 0,
-        "text-outline-width": 0,
-        "font-family": mono,
-        "font-size": 10.5,
-        "background-color": cssVar("--subnet"),
-        "border-width": 1.5,
-        "border-color": cssVar("--subnet-border"),
+        "text-margin-x": 9,
+        "text-background-opacity": 0,
+        "text-border-width": 0,
+        "font-family": v.mono,
+        "font-size": 11,
+        "font-weight": 500,
+        "background-color": v.subnet,
+        "background-image": () => iconUri("network", v.muted),
+        "background-width": 14,
+        "background-height": 14,
+        "background-position-x": 12,
+        "border-width": 1,
+        "border-color": v.subnetBorder,
       },
     },
-    { selector: "node[type='subnet'][?local]", style: { "border-style": "dashed", height: 20, "font-size": 9.5, color: muted } },
+    {
+      selector: "node[type='subnet'][?local]",
+      style: { "border-style": "dashed", height: 24, "corner-radius": 12, "font-size": 9.5, color: v.muted, "background-opacity": 0.6 },
+    },
     {
       selector: "edge",
-      style: { width: 1.5, "line-color": cssVar("--edge"), "curve-style": "bezier", "overlay-opacity": 0 },
+      style: {
+        width: 1.6,
+        "line-color": v.edge,
+        "curve-style": "bezier",
+        "line-cap": "round",
+        "overlay-opacity": 0,
+        "transition-property": "opacity, line-color, width",
+        "transition-duration": 180,
+      },
     },
-    { selector: "edge[type='container']", style: { "line-style": "dashed" } },
+    { selector: "edge[type='container']", style: { "line-style": "dashed", "line-dash-pattern": [3, 4] } },
     {
       selector: "edge.show-label",
       style: {
         label: "data(label)",
-        "font-family": mono,
+        "font-family": v.mono,
         "font-size": 9.5,
-        color: muted,
-        "text-background-color": bg,
-        "text-background-opacity": 0.9,
+        color: v.fg,
+        ...chip,
         "text-background-padding": 2,
         "text-rotation": "autorotate",
+        "min-zoomed-font-size": 6,
       },
     },
-    { selector: ".faded", style: { opacity: 0.12 } },
-    { selector: "node.match", style: { "border-width": 3, "border-color": accent, "border-style": "solid" } },
-    { selector: "node:selected", style: { "border-width": 3.5, "border-color": accent, "border-style": "solid" } },
-    { selector: "edge:selected, edge.hl", style: { "line-color": accent, width: 2.5 } },
+    { selector: ".dim", style: { opacity: 0.35 } },
+    { selector: ".faded", style: { opacity: 0.1 } },
+    {
+      selector: "node.match",
+      style: { "underlay-color": v.accent, "underlay-opacity": 0.3, "underlay-padding": 9, "border-color": v.accent },
+    },
+    {
+      selector: "node:selected",
+      style: {
+        "border-color": v.accent, "border-width": 3,
+        "underlay-color": v.accent, "underlay-opacity": 0.25, "underlay-padding": 10,
+      },
+    },
+    // underlay ignores corner-radius: subnets get an outline instead
+    {
+      selector: "node[type='subnet']:selected, node[type='subnet'].match",
+      style: {
+        "border-width": 1.5, "border-color": v.accent, "background-color": cssVar("--accent-soft"), "underlay-opacity": 0,
+        "outline-width": 4, "outline-color": v.accent, "outline-opacity": 0.22, "outline-offset": 1,
+      },
+    },
+    {
+      selector: "edge.hl",
+      style: { "line-color": v.accent, width: 2.4, "line-style": "dashed", "line-dash-pattern": [7, 5] },
+    },
   ];
 }
 
-function layoutOptions(name, cy) {
+function layoutOptions(name, cy, animate) {
+  const anim = animate && !reducedMotion()
+    ? { animate: "end", animationDuration: 550, animationEasing: "ease-in-out-cubic" }
+    : { animate: false };
   if (name === "concentric") {
     return {
       name,
-      animate: false,
+      ...anim,
       concentric: (n) => (n.data("type") === "subnet" ? (n.data("local") ? 2 : 3) : n.data("type") === "host" ? 2 : 1),
       levelWidth: () => 1,
-      minNodeSpacing: 24,
-      padding: 40,
+      minNodeSpacing: 30,
+      padding: 60,
     };
   }
   if (name === "breadthfirst") {
     const roots = cy.nodes("[type='subnet'][!local]");
     return {
       name,
-      animate: false,
+      ...anim,
       directed: false,
       roots: roots.length ? roots : cy.nodes("[type='host']"),
-      spacingFactor: 1.1,
-      padding: 40,
+      spacingFactor: 1.15,
+      padding: 60,
     };
   }
   return {
     name: "cose",
-    animate: false,
+    ...(anim.animate ? { ...anim, animate: "end" } : anim),
     randomize: true,
     nodeDimensionsIncludeLabels: true,
-    nodeRepulsion: (n) => (n.data("type") === "subnet" ? 16000 : n.data("type") === "host" ? 9000 : 3000),
-    idealEdgeLength: (e) => (e.data("type") === "container" ? 35 : e.target().data("local") ? 45 : 100),
+    nodeRepulsion: (n) => (n.data("type") === "subnet" ? 18000 : n.data("type") === "host" ? 11000 : 3500),
+    idealEdgeLength: (e) => (e.data("type") === "container" ? 40 : e.target().data("local") ? 55 : 115),
     edgeElasticity: (e) => (e.target().data("local") ? 200 : 100),
     gravity: 0.3,
     numIter: 2500,
-    componentSpacing: 90,
-    padding: 40,
+    componentSpacing: 100,
+    padding: 60,
   };
 }
 
 export default {
-  components: { OsBadge },
+  components: { OsBadge, Icon },
   template: `
     <div class="map-layout">
-      <div class="map-toolbar">
-        <label class="check"><input type="checkbox" v-model="settings.containers" @change="reload"> Container</label>
-        <label class="check"><input type="checkbox" v-model="settings.ipv6" @change="reload"> IPv6-Netze</label>
-        <input type="search" v-model="filter" placeholder="In der Karte hervorheben …" aria-label="Knoten filtern">
-        <select v-model="settings.layout" @change="relayout" aria-label="Layout">
-          <option value="cose">Layout: Kräfte</option>
-          <option value="concentric">Layout: Ringe</option>
-          <option value="breadthfirst">Layout: Baum</option>
-        </select>
-        <button @click="relayout">Neu anordnen</button>
-        <button @click="fit">Einpassen</button>
-        <span class="muted small">{{ statsText }}</span>
+      <div ref="canvas" class="map-canvas" :class="{ready: !loading}"></div>
+
+      <div class="map-hud">
+        <div class="glass hud-group">
+          <label class="hud-search">
+            <Icon name="search" :size="15" />
+            <input type="search" v-model="filter" placeholder="In der Karte suchen …" aria-label="Knoten hervorheben">
+          </label>
+          <span class="hud-sep"></span>
+          <button class="chip-toggle" :aria-pressed="settings.containers" @click="toggle('containers')">
+            <Icon name="container" :size="14" /> Container
+          </button>
+          <button class="chip-toggle" :aria-pressed="settings.ipv6" @click="toggle('ipv6')">IPv6</button>
+          <span class="hud-sep"></span>
+          <div class="seg seg-sm" role="radiogroup" aria-label="Layout">
+            <button v-for="(label, key) in layouts" :key="key" :class="{active: settings.layout === key}"
+                    role="radio" :aria-checked="settings.layout === key" @click="setLayout(key)">{{ label }}</button>
+          </div>
+        </div>
+        <div class="glass hud-stats" v-if="!loading && !isEmpty">
+          <span><b>{{ nodeCount.host }}</b> {{ nodeCount.host === 1 ? 'Host' : 'Hosts' }}</span>
+          <span><b>{{ nodeCount.container }}</b> Container</span>
+          <span><b>{{ nodeCount.subnet }}</b> {{ nodeCount.subnet === 1 ? 'Netz' : 'Netze' }}</span>
+          <span v-if="filter.trim()" class="hud-match">{{ matchCount }} Treffer</span>
+        </div>
       </div>
-      <div class="map-body">
-        <div ref="canvas" class="map-canvas"></div>
-        <div v-if="loading" class="map-overlay">Lade Karte …</div>
-        <div v-else-if="error" class="map-overlay"><div class="error">{{ error }}</div></div>
-        <div v-else-if="isEmpty" class="map-overlay">
-          <div class="empty">Noch keine Hosts erfasst. Installiere den Agent auf einem Host (<code>agent/install.sh</code>).</div>
-        </div>
 
-        <div class="card map-legend" v-if="legend.length">
-          <div class="row"><span class="shape host"></span>Host</div>
-          <div class="row"><span class="shape container"></span>Container</div>
-          <div class="row"><span class="shape subnet"></span>Subnetz</div>
-          <div class="row"><span class="shape subnet local"></span>Lokales Netz (Docker, Podman, libvirt)</div>
-          <div class="row" v-for="o in legend" :key="o.id" style="margin-top:2px">
-            <span class="dot" :style="{background: o.color}"></span>{{ o.id }} <span class="muted">({{ o.count }})</span>
-          </div>
-        </div>
+      <div class="glass map-zoom" :class="{shifted: !!selected}">
+        <button class="ghost" @click="zoom(1.3)" title="Vergrößern" aria-label="Vergrößern"><Icon name="plus" /></button>
+        <button class="ghost" @click="zoom(1 / 1.3)" title="Verkleinern" aria-label="Verkleinern"><Icon name="minus" /></button>
+        <button class="ghost" @click="fit(true)" title="Einpassen" aria-label="Einpassen"><Icon name="fit" /></button>
+        <button class="ghost" @click="relayout(true)" title="Neu anordnen" aria-label="Neu anordnen"><Icon name="shuffle" /></button>
+      </div>
 
-        <aside class="card map-panel" v-if="selected">
-          <button class="ghost close" @click="clearSelection" aria-label="Schließen">✕</button>
-          <div class="card-body" v-if="selected.type === 'subnet'">
-            <div>
-              <h3>{{ selected.local ? 'Lokales Netz' : 'Subnetz' }}</h3>
-              <h1 class="mono" style="font-size:18px">{{ selected.label }}</h1>
-              <div class="muted" v-if="selected.name">{{ selected.name }}</div>
-            </div>
-            <dl class="kv">
-              <dt>Familie</dt><dd>IPv{{ selected.family }}</dd>
-              <dt v-if="selected.vlan">VLAN</dt><dd v-if="selected.vlan">{{ selected.vlan }}</dd>
-              <dt v-if="selected.local">Host</dt><dd v-if="selected.local">{{ ownerLabel }}</dd>
-              <dt>Mitglieder</dt><dd>{{ neighbors.length }}</dd>
-            </dl>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Host / Container</th><th>Adresse</th></tr></thead>
-                <tbody>
-                  <tr v-for="n in neighbors" :key="n.id">
-                    <td><a :href="hostHref(n.node.host_id)">{{ n.node.label }}</a>
-                      <span v-if="n.node.type === 'container'" class="muted small"> Container</span></td>
-                    <td class="mono">{{ n.addresses }}</td>
-                  </tr>
-                </tbody>
-              </table>
+      <div v-if="loading" class="map-overlay"><span class="spinner"></span> Lade Karte …</div>
+      <div v-else-if="error" class="map-overlay"><div class="error">{{ error }}</div></div>
+      <div v-else-if="isEmpty" class="map-overlay">
+        <div class="glass map-empty">
+          <Icon name="server" :size="28" />
+          <strong>Noch keine Hosts erfasst</strong>
+          <span class="muted" v-if="admin">Unter <a href="#/hosts">Hosts → Host hinzufügen</a> den Installationsbefehl kopieren und auf einem Host ausführen.</span>
+          <span class="muted" v-else>Sobald ein Admin Hosts hinzufügt, erscheinen sie hier.</span>
+        </div>
+      </div>
+
+      <div class="glass map-legend" v-if="legend.length" :class="{collapsed: !settings.legend}">
+        <button class="legend-head ghost" @click="toggle('legend', false)" :aria-expanded="settings.legend">
+          <Icon name="layers" :size="14" /> Legende
+        </button>
+        <template v-if="settings.legend">
+          <div class="legend-shapes">
+            <span><span class="shape host"></span>Host</span>
+            <span><span class="shape container"></span>Container</span>
+            <span><span class="shape subnet"></span>Subnetz</span>
+            <span><span class="shape subnet local"></span>Lokales Netz</span>
+          </div>
+          <div class="legend-os">
+            <button v-for="o in legend" :key="o.id" class="os-chip" :class="{active: filter.trim().toLowerCase() === o.id}"
+                    @click="filter = filter.trim().toLowerCase() === o.id ? '' : o.id" :title="'Nur ' + o.id + ' hervorheben'">
+              <span class="dot" :style="{background: o.color}"></span>{{ o.id }}<span class="n">{{ o.count }}</span>
+            </button>
+          </div>
+        </template>
+      </div>
+
+      <transition name="panel">
+        <aside class="glass map-panel" v-if="selected" :key="selected.id">
+          <button class="ghost close" @click="clearSelection" aria-label="Schließen"><Icon name="close" /></button>
+          <div class="panel-head">
+            <span class="panel-avatar" :style="{'--c': selected.type === 'subnet' ? 'var(--muted)' : selected.color}">
+              <Icon :name="selected.type === 'subnet' ? 'network' : selected.type === 'container' ? 'container' : 'server'" :size="20" />
+            </span>
+            <div style="min-width:0">
+              <div class="panel-kind">{{ kindLabel }}</div>
+              <h2 :class="{mono: selected.type === 'subnet'}">{{ panelTitle }}</h2>
             </div>
           </div>
-          <div class="card-body" v-else>
-            <div>
-              <h3>{{ selected.type === 'container' ? 'Container' : 'Host' }}</h3>
-              <h1 style="font-size:18px; overflow-wrap:anywhere">{{ selected.type === 'container' ? selected.label : (selected.hostname || selected.label) }}</h1>
-              <OsBadge :os="selected" />
+
+          <template v-if="selected.type === 'subnet'">
+            <div class="muted" v-if="selected.name">{{ selected.name }}</div>
+            <div class="panel-stats">
+              <div><b>IPv{{ selected.family }}</b><span>Familie</span></div>
+              <div><b>{{ neighbors.length }}</b><span>Mitglieder</span></div>
+              <div v-if="selected.vlan"><b>{{ selected.vlan }}</b><span>VLAN</span></div>
             </div>
+            <dl class="kv" v-if="selected.local"><dt>Auf Host</dt><dd>{{ ownerLabel }}</dd></dl>
+            <ul class="member-list">
+              <li v-for="n in neighbors" :key="n.id">
+                <span class="dot" :style="{background: n.node.color}"></span>
+                <a :href="hostHref(n.node.host_id)">{{ n.node.label }}</a>
+                <span v-if="n.node.type === 'container'" class="badge">Container</span>
+                <span class="mono muted addr">{{ n.addresses }}</span>
+              </li>
+            </ul>
+          </template>
+
+          <template v-else>
+            <OsBadge :os="selected" />
+            <div class="panel-stats" v-if="detail">
+              <div><b>{{ detail.counts.packages }}</b><span>Pakete</span></div>
+              <div><b>{{ detail.counts.services }}</b><span>Dienste</span></div>
+              <div><b>{{ detail.counts.ports }}</b><span>Ports</span></div>
+              <div v-if="selected.type === 'host'"><b>{{ detail.containers.filter(c => c.is_active).length }}</b><span>Container</span></div>
+            </div>
+            <div class="panel-stats placeholder" v-else><div v-for="i in 3" :key="i"></div></div>
             <dl class="kv">
               <template v-if="selected.type === 'container'">
                 <dt>Image</dt><dd class="mono">{{ selected.image || '–' }}</dd>
@@ -207,32 +340,28 @@ export default {
                 <dt>Kernel</dt><dd class="mono">{{ detail.kernel_release || '–' }}</dd>
                 <dt v-if="detail.virtualization">Virtualisierung</dt><dd v-if="detail.virtualization">{{ detail.virtualization }}</dd>
                 <dt>Zuletzt gesehen</dt><dd>{{ ago(detail.last_seen) }}</dd>
-                <dt>Pakete</dt><dd>{{ detail.counts.packages }}</dd>
-                <dt>Dienste</dt><dd>{{ detail.counts.services }}</dd>
-                <dt>Ports</dt><dd>{{ detail.counts.ports }}</dd>
-                <dt v-if="selected.type === 'host'">Container</dt><dd v-if="selected.type === 'host'">{{ detail.containers.filter(c => c.is_active).length }}</dd>
               </template>
             </dl>
             <div v-if="neighbors.length">
-              <h3>Netze</h3>
-              <table>
-                <tbody>
-                  <tr v-for="n in neighbors" :key="n.id">
-                    <td class="mono">{{ n.addresses || '–' }}</td>
-                    <td class="mono muted">{{ n.node.type === 'subnet' ? n.node.label : 'Host-Netz' }}</td>
-                  </tr>
-                </tbody>
-              </table>
+              <div class="panel-section">Netze</div>
+              <ul class="member-list">
+                <li v-for="n in neighbors" :key="n.id">
+                  <span class="mono">{{ n.addresses || '–' }}</span>
+                  <span class="mono muted addr">{{ n.node.type === 'subnet' ? n.node.label : 'Host-Netz' }}</span>
+                </li>
+              </ul>
             </div>
-            <a class="btn" :href="hostHref(selected.host_id)">Details öffnen →</a>
-          </div>
+            <a class="btn primary-btn" :href="hostHref(selected.host_id)">Details öffnen →</a>
+          </template>
         </aside>
-      </div>
+      </transition>
     </div>`,
   data() {
     return {
       settings: loadSettings(),
+      layouts: LAYOUTS,
       filter: "",
+      matchCount: 0,
       loading: true,
       error: null,
       isEmpty: false,
@@ -244,9 +373,15 @@ export default {
     };
   },
   computed: {
-    statsText() {
-      const c = this.nodeCount;
-      return `${plural(c.host, "Host", "Hosts")} · ${c.container} Container · ${plural(c.subnet, "Netz", "Netze")}`;
+    admin() { return isAdmin(); },
+    kindLabel() {
+      const s = this.selected;
+      if (s.type === "subnet") return s.local ? "Lokales Netz" : "Subnetz";
+      return s.type === "container" ? "Container" : "Host";
+    },
+    panelTitle() {
+      const s = this.selected;
+      return s.type === "host" ? (s.hostname || s.label) : s.label;
     },
     ownerLabel() {
       const owner = this.selected?.owner && this.cy?.getElementById(this.selected.owner);
@@ -258,7 +393,10 @@ export default {
     },
   },
   watch: {
-    filter() { this.applyFilter(); },
+    filter() {
+      if (this.selected) this.clearSelection(); // also re-applies the filter
+      else this.applyFilter();
+    },
   },
   mounted() {
     this.cy = cytoscape({
@@ -274,8 +412,22 @@ export default {
     this.cy.on("dbltap", "node[host_id]", (e) => { location.hash = this.hostHref(e.target.data("host_id")); });
     this.cy.on("mouseover", "edge", (e) => e.target.addClass("show-label"));
     this.cy.on("mouseout", "edge", (e) => { if (!e.target.hasClass("keep-label")) e.target.removeClass("show-label"); });
-    this.cy.on("mouseover", "node", () => { this.$refs.canvas.style.cursor = "pointer"; });
-    this.cy.on("mouseout", "node", () => { this.$refs.canvas.style.cursor = ""; });
+    this.cy.on("mouseover", "node", (e) => {
+      this.$refs.canvas.style.cursor = "pointer";
+      if (this.selected || this.filter.trim()) return;
+      // hover: bring the node and its neighbours forward
+      this.cy.batch(() => this.cy.elements().not(e.target.closedNeighborhood()).addClass("dim"));
+    });
+    this.cy.on("mouseout", "node", () => {
+      this.$refs.canvas.style.cursor = "";
+      this.cy.elements().removeClass("dim");
+    });
+    this.onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (this.selected) this.clearSelection();
+      else if (this.filter && document.activeElement?.closest(".hud-search")) this.filter = "";
+    };
+    window.addEventListener("keydown", this.onKey);
     this.colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
     this.onScheme = () => this.cy.style(graphStyle());
     this.colorScheme.addEventListener("change", this.onScheme);
@@ -283,6 +435,8 @@ export default {
   },
   beforeUnmount() {
     this.colorScheme.removeEventListener("change", this.onScheme);
+    window.removeEventListener("keydown", this.onKey);
+    cancelAnimationFrame(this.flowRaf);
     this.cy.destroy();
   },
   methods: {
@@ -291,6 +445,15 @@ export default {
     hostHref(id) { return href(`/hosts/${id}`); },
     saveSettings() {
       try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch { /* ignore */ }
+    },
+    toggle(key, reload = true) {
+      this.settings[key] = !this.settings[key];
+      this.saveSettings();
+      if (reload) this.reload();
+    },
+    setLayout(key) {
+      this.settings.layout = key;
+      this.relayout(true);
     },
     async reload() {
       this.saveSettings();
@@ -321,8 +484,9 @@ export default {
           group: "nodes",
           data: {
             ...n,
-            color: n.type === "subnet" ? cssVar("--subnet") : osColor(n.os_id),
-            w: n.type === "subnet" ? Math.max(70, n.label.length * 6.8 + 20) : 30,
+            color: n.type === "subnet" ? cssVar("--muted") : osColor(n.os_id),
+            // room for the network icon on the left
+            w: n.type === "subnet" ? Math.max(96, n.label.length * 7 + 46) : 30,
             search,
           },
         };
@@ -337,34 +501,91 @@ export default {
         this.cy.elements().remove();
         this.cy.add([...nodes, ...edges]);
       });
-      this.relayout();
-      this.applyFilter();
+      // after Vue rendered the legend: fit() keeps clear of it
+      this.$nextTick(() => {
+        this.relayout(false);
+        this.applyFilter();
+      });
     },
-    relayout() {
+    relayout(animate = false) {
       this.saveSettings();
       if (!this.cy.elements().length) return;
-      this.cy.layout(layoutOptions(this.settings.layout, this.cy)).run();
-      this.fit();
+      const layout = this.cy.layout(layoutOptions(this.settings.layout, this.cy, animate));
+      if (animate && !reducedMotion()) {
+        layout.one("layoutstop", () => this.fit(true));
+        layout.run();
+      } else {
+        layout.run();
+        this.fit(false);
+      }
     },
-    fit() { this.cy.fit(undefined, 40); },
+    // Like cy.fit(), but keeps clear of the floating toolbar, legend and panel and does not
+    // blow up small graphs.
+    fit(animate = false) {
+      const eles = this.cy.elements();
+      if (!eles.length) return;
+      const box = this.$refs.canvas.getBoundingClientRect();
+      const mobile = box.width < 700;
+      const inset = {
+        top: (this.$el.querySelector(".map-hud")?.offsetHeight || 0) + 30,
+        bottom: (this.$el.querySelector(".map-legend")?.offsetHeight || 0) + 34,
+        left: 40,
+        right: this.selected && !mobile ? 400 : 70,
+      };
+      const w = Math.max(100, box.width - inset.left - inset.right);
+      const h = Math.max(100, box.height - inset.top - inset.bottom);
+      const bb = eles.boundingBox({ includeLabels: true });
+      const zoom = Math.min(1.4, this.cy.maxZoom(), Math.max(this.cy.minZoom(), Math.min(w / (bb.w || 1), h / (bb.h || 1))));
+      const pan = {
+        x: inset.left + (w - bb.w * zoom) / 2 - bb.x1 * zoom,
+        y: inset.top + (h - bb.h * zoom) / 2 - bb.y1 * zoom,
+      };
+      if (animate && !reducedMotion()) {
+        this.cy.animate({ zoom, pan }, { duration: 350, easing: "ease-out-cubic" });
+      } else {
+        this.cy.viewport({ zoom, pan });
+      }
+    },
+    zoom(factor) {
+      const level = Math.min(this.cy.maxZoom(), Math.max(this.cy.minZoom(), this.cy.zoom() * factor));
+      const box = this.$refs.canvas.getBoundingClientRect();
+      this.cy.animate({ zoom: { level, renderedPosition: { x: box.width / 2, y: box.height / 2 } } },
+        { duration: reducedMotion() ? 0 : 200, easing: "ease-out-cubic" });
+    },
     applyFilter() {
       const f = this.filter.trim().toLowerCase();
       this.cy.batch(() => {
-        this.cy.elements().removeClass("match");
+        this.cy.elements().removeClass("match dim");
         if (!this.selected) this.cy.elements().removeClass("faded");
+        this.matchCount = 0;
         if (!f) return;
         const matched = this.cy.nodes().filter((n) => n.data("search").includes(f));
+        this.matchCount = matched.length;
         matched.addClass("match");
         this.cy.elements().not(matched.closedNeighborhood()).addClass("faded");
       });
     },
+    // "flowing" dashes on the edges of the selected node
+    startFlow() {
+      if (this.flowRaf || reducedMotion()) return;
+      let offset = 0;
+      const step = () => {
+        const edges = this.cy.edges(".hl");
+        if (!edges.length) { this.flowRaf = null; return; }
+        offset = (offset + 0.5) % 1200;
+        edges.style("line-dash-offset", -offset);
+        this.flowRaf = requestAnimationFrame(step);
+      };
+      this.flowRaf = requestAnimationFrame(step);
+    },
     async select(node) {
       this.cy.batch(() => {
-        this.cy.elements().removeClass("faded hl show-label keep-label");
+        this.cy.elements().removeClass("faded hl show-label keep-label dim");
         const hood = node.closedNeighborhood();
         this.cy.elements().not(hood).addClass("faded");
         hood.edges().addClass("hl show-label keep-label");
       });
+      this.startFlow();
       this.selected = node.data();
       this.neighbors = node.connectedEdges().map((e) => {
         const other = e.source().id() === node.id() ? e.target() : e.source();
@@ -390,4 +611,3 @@ export default {
     },
   },
 };
-
