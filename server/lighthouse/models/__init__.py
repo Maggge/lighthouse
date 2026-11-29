@@ -5,8 +5,10 @@ from .history import ChangeAction, ChangeEvent, EntityType, Scan
 from .host import Host, HostKind
 from .network import IpAddress, NetworkInterface, Port, Subnet
 from .software import CronJob, HostSetting, Package, Service
+from .user import AuthSource, Role, User, UserSession
 
 __all__ = [
+    "AuthSource",
     "ChangeAction",
     "ChangeEvent",
     "CronJob",
@@ -18,9 +20,12 @@ __all__ = [
     "NetworkInterface",
     "Package",
     "Port",
+    "Role",
     "Scan",
     "Service",
     "Subnet",
+    "User",
+    "UserSession",
     "as_utc",
     "utcnow",
 ]

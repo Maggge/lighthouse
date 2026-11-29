@@ -9,10 +9,10 @@ from sqlmodel import select
 
 from ..models import Host, HostKind, IpAddress, NetworkInterface, Package, Port, Scan, Service, Subnet
 from ..schemas.api import HostRead
-from ..security import SessionDep, require_admin
+from ..security import SessionDep, require_user
 from .filters import contains_ci
 
-router = APIRouter(prefix="/api/v1", tags=["overview"], dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/api/v1", tags=["overview"], dependencies=[Depends(require_user)])
 
 # Bridges whose subnets only exist on one host (Docker/Podman/libvirt defaults are the same everywhere).
 LOCAL_BRIDGE = re.compile(r"^(docker\d*|br-[0-9a-f]{12}|podman\d*|cni-podman\d*|cni\d*|virbr\d*|lxcbr\d*|lxdbr\d*)$")

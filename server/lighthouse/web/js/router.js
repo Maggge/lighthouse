@@ -11,11 +11,14 @@ const ROUTES = [
   { name: "services", re: /^\/services$/ },
   { name: "hosts", re: /^\/hosts$/ },
   { name: "host", re: /^\/hosts\/(?<id>\d+)$/ },
+  { name: "users", re: /^\/users$/ },
+  { name: "account", re: /^\/account$/ },
 ];
 
 function parse() {
   const hash = location.hash.replace(/^#/, "") || "/map";
-  const [path, qs] = hash.split("?");
+  let [path, qs] = hash.split("?");
+  if (path === "/" || path === "") path = "/map";
   const match = ROUTES.map((r) => ({ r, m: path.match(r.re) })).find((x) => x.m);
   route.path = path;
   route.name = match ? match.r.name : "notfound";

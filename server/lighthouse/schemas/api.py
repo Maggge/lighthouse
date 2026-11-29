@@ -85,3 +85,18 @@ class SubnetUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     vlan: int | None = None
+
+
+class UserRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int | None
+    username: str
+    display_name: str | None
+    email: str | None
+    role: str
+    auth_source: str
+    is_active: bool
+    created_at: datetime | None = None
+    last_login: datetime | None = None
+    password_changed_at: datetime | None = None

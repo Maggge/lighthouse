@@ -21,10 +21,10 @@ from ..models import (
     as_utc,
 )
 from ..schemas.api import HostDetail, HostRead, StateAt
-from ..security import SessionDep, require_admin
+from ..security import SessionDep, require_admin, require_user
 from .filters import contains_ci
 
-router = APIRouter(prefix="/api/v1/hosts", tags=["hosts"], dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/api/v1/hosts", tags=["hosts"], dependencies=[Depends(require_user)])
 
 CHILD_TABLES: dict[str, tuple[type[SQLModel], tuple]] = {
     # path -> (model, default ordering)
@@ -186,7 +186,7 @@ def state_at(host_id: int, entity_type: str, entity_key: str, at: datetime, sess
     )
 
 
-@router.post("/{host_id}/revoke-token", response_model=HostRead)
+@router.post("/{host_id}/revoke-token", response_model=HostRead, dependencies=[Depends(require_admin)])
 def revoke_token(host_id: int, session: SessionDep):
     """Revoke the agent token. The agent can then re-register with the enrollment key."""
     host = _get_host(session, host_id)
@@ -198,7 +198,7 @@ def revoke_token(host_id: int, session: SessionDep):
     return host
 
 
-@router.delete("/{host_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{host_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
 def delete_host(host_id: int, session: SessionDep):
     """Delete a host incl. containers, inventory and history (DB cascades)."""
     _get_host(session, host_id)

@@ -6,10 +6,15 @@ requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.20.1",
     "fastapi>=0.165.0",
+    "httpx>=0.29.0",
     "pydantic-settings>=2.16.3",
+    "pyjwt[crypto]>=2.15.1",
     "sqlmodel>=0.0.50",
     "uvicorn[standard]>=0.54.0",
 ]
+
+[project.scripts]
+lighthouse-admin = "lighthouse.cli:main"
 
 [project.optional-dependencies]
 mariadb = [

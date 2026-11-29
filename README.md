@@ -12,8 +12,9 @@ ein Dashboard und einen CVE-Tracker.
 
 ```bash
 uv sync --all-extras                 # inkl. pymysql für MariaDB
-cp .env.example .env                 # Enrollment-Key und Admin-Token setzen!
+cp .env.example .env                 # Enrollment-Key setzen!
 uv run alembic upgrade head
+uv run lighthouse-admin create-user <name>    # erster Admin, fragt nach dem Passwort
 uv run uvicorn lighthouse.main:app --host 0.0.0.0 --port 8000
 ```
 
@@ -25,7 +26,11 @@ Konfiguration über Umgebungsvariablen oder `.env`:
 |---|---|
 | `LIGHTHOUSE_DATABASE_URL` | `sqlite:///./lighthouse.db` oder `mysql+pymysql://user:pw@host/lighthouse?charset=utf8mb4` |
 | `LIGHTHOUSE_ENROLLMENT_KEY` | Gemeinsamer Schlüssel, mit dem sich Agents einmalig registrieren |
-| `LIGHTHOUSE_ADMIN_TOKEN` | Bearer-Token für die Lese-/Admin-API und die Anmeldung im Webinterface |
+| `LIGHTHOUSE_ADMIN_TOKEN` | Optional: Bearer-Token mit Admin-Rechten für Skripte/curl (leer = aus) |
+| `LIGHTHOUSE_SESSION_IDLE_MINUTES` / `_SESSION_MAX_HOURS` | Abmeldung nach Inaktivität (480 min) bzw. spätestens nach 168 h |
+| `LIGHTHOUSE_COOKIE_SECURE` | `Secure`-Flag des Sitzungs-Cookies; Standard: nur bei Aufruf über https |
+| `LIGHTHOUSE_LOCAL_LOGIN` | `false` erlaubt nur noch die Anmeldung über Microsoft |
+| `LIGHTHOUSE_ENTRA_*`, `LIGHTHOUSE_PUBLIC_URL` | Microsoft-Entra-Anmeldung, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung) |
 
 **MariaDB:** Die Datenbank leer anlegen (`CREATE DATABASE lighthouse`), dann `alembic upgrade head`.
 Die Tabellen werden mit `utf8mb4_bin` erzeugt. Eindeutige Schlüssel unterscheiden damit Groß- und
@@ -37,8 +42,8 @@ Kleinschreibung, wie in SQLite.
 
 ## Webinterface
 
-`http://localhost:8000/` (leitet auf `/ui/` weiter). Anmeldung mit dem Admin-Token. Das Token bleibt im
-Browser gespeichert (localStorage), bis man sich abmeldet.
+`http://localhost:8000/` (leitet auf `/ui/` weiter). Anmeldung mit Benutzername und Passwort oder über
+Microsoft, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung).
 
 - **Nodemap:** Subnetze, Hosts und Container als Graph. Ein Klick auf einen Knoten zeigt Details,
   ein Doppelklick öffnet die Host-Seite. Docker-, Podman- und libvirt-Netze (`docker0`, `br-…`,
@@ -49,10 +54,72 @@ Browser gespeichert (localStorage), bis man sich abmeldet.
 - **Pakete:** Installationen eines Pakets über alle Systeme mit Versionsverteilung.
 - **Hosts:** Liste mit Filtern (Typ, OS, Name/Image) und Detailseite mit Paketen, Diensten, Ports,
   Adressen, Interfaces, Cronjobs, Einstellungen, Historie und Scans.
+- **Benutzer** (nur Admins): Benutzer anlegen, Rolle ändern, deaktivieren, Passwort zurücksetzen,
+  überall abmelden. **Mein Konto** (Klick auf den Namen): eigenes Passwort ändern.
 
 Das Interface ist ohne Build-Schritt gebaut: Vue 3 und Cytoscape.js liegen unter
 `server/lighthouse/web/vendor/` und werden vom Server mit ausgeliefert, es braucht also weder Node.js
 noch Internetzugang. Die Seiten liegen in `server/lighthouse/web/js/views/`.
+
+## Benutzer und Anmeldung
+
+Rollen: **Admin** (alles, inkl. Benutzerverwaltung, Token sperren, Hosts löschen, Subnetze pflegen) und
+**Leser** (nur lesen).
+
+**Lokale Benutzer** melden sich mit Passwort an (mind. 10 Zeichen, gespeichert als scrypt-Hash). Den
+ersten Admin legt man auf dem Server an, weitere im Webinterface unter *Benutzer*:
+
+```bash
+uv run lighthouse-admin create-user markus                  # Rolle admin, fragt nach dem Passwort
+uv run lighthouse-admin create-user anna --role viewer
+uv run lighthouse-admin set-password markus                 # Passwort vergessen
+uv run lighthouse-admin list-users
+```
+
+Nach 10 Fehlversuchen für einen Benutzernamen (bzw. 50 von einer IP) innerhalb von 15 Minuten ist die
+Anmeldung vorübergehend gesperrt.
+
+**Sitzungen:** Nach der Anmeldung setzt der Server ein HttpOnly-Cookie. In der Datenbank (`user_session`)
+steht nur dessen SHA-256-Hash. Wird ein Benutzer deaktiviert, gelöscht oder bekommt er ein neues Passwort,
+werden seine Sitzungen sofort beendet. Hinter einem Reverse-Proxy mit TLS uvicorn mit
+`--proxy-headers --forwarded-allow-ips=<proxy-ip>` starten, damit das Cookie das `Secure`-Flag bekommt
+(oder `LIGHTHOUSE_COOKIE_SECURE=true` setzen).
+
+### Microsoft Entra ID (SSO)
+
+1. Entra Admin Center → *App-Registrierungen* → *Neue Registrierung*: Name „Lighthouse“, *Nur Konten in
+   diesem Organisationsverzeichnis*, Umleitungs-URI Plattform **Web**:
+   `https://lighthouse.example.org/api/v1/auth/entra/callback`.
+   Lokal zum Testen geht auch `http://localhost:8000/api/v1/auth/entra/callback`.
+2. *Zertifikate & Geheimnisse* → *Neuer geheimer Clientschlüssel*. Den **Wert** als
+   `LIGHTHOUSE_ENTRA_CLIENT_SECRET` eintragen und das Ablaufdatum notieren.
+3. In der `.env`:
+   ```
+   LIGHTHOUSE_PUBLIC_URL=https://lighthouse.example.org
+   LIGHTHOUSE_ENTRA_TENANT_ID=<Verzeichnis-ID (Mandant)>
+   LIGHTHOUSE_ENTRA_CLIENT_ID=<Anwendungs-ID (Client)>
+   LIGHTHOUSE_ENTRA_CLIENT_SECRET=<Wert des Geheimnisses>
+   ```
+   Danach zeigt die Anmeldeseite *Mit Microsoft anmelden*.
+
+Welche Entra-Benutzer hinein dürfen und mit welcher Rolle, regelt `LIGHTHOUSE_ENTRA_ROLE_SOURCE`:
+
+- **`local`** (Standard): Rollen werden in Lighthouse gepflegt. Ein Admin legt den Benutzer unter
+  *Benutzer → Microsoft Entra* mit seinem Anmeldenamen (UPN, z. B. `max.muster@firma.at`) an. Bei der
+  ersten Anmeldung wird das Konto über die Entra-Objekt-ID fest verknüpft. Unbekannte Benutzer werden
+  abgewiesen. Mit `LIGHTHOUSE_ENTRA_DEFAULT_ROLE=viewer` werden sie stattdessen als Leser angelegt.
+  Dann sollte in Entra unter *Unternehmensanwendungen → Lighthouse → Eigenschaften* die Option
+  *Zuweisung erforderlich* aktiv sein, sonst kommt jeder im Tenant hinein.
+- **`claims`**: Rollen kommen aus Entra. In der App-Registrierung unter *App-Rollen* die Rollen
+  `Lighthouse.Admin` und `Lighthouse.Viewer` anlegen (Mitgliedstyp: Benutzer/Gruppen) und unter
+  *Unternehmensanwendungen → Lighthouse → Benutzer und Gruppen* zuweisen. Die Rolle wird bei jeder
+  Anmeldung übernommen, ohne Rolle wird der Benutzer abgewiesen. Die Rollennamen sind über
+  `LIGHTHOUSE_ENTRA_ADMIN_ROLE` / `_VIEWER_ROLE` änderbar.
+
+Ein Entra-Login übernimmt nie ein lokales Passwort-Konto mit demselben Namen.
+
+Technik: OpenID Connect (Authorization Code Flow mit PKCE und Client-Secret). Das ID-Token wird gegen
+die Signaturschlüssel des Tenants geprüft, außerdem Aussteller, Audience, Ablauf und Nonce.
 
 ## Agent
 
@@ -102,6 +169,7 @@ neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abscha
 | `port` | Offene Ports; bei Containern inkl. Mapping auf den Host (`published_address:published_port`) |
 | `scan` | Ein Eintrag pro empfangenem Report (Dauer, Fehler, Anzahl Änderungen) |
 | `change_event` | **Historie**: `added` / `changed` / `removed` pro Element mit Zeitstempel |
+| `app_user`, `user_session` | Benutzer (lokal/Entra, Rolle) und Browser-Sitzungen |
 
 ### Historie
 
@@ -127,7 +195,9 @@ Besonderheiten:
 
 ## API (Auswahl)
 
-Alle Endpunkte außer `/api/v1/agent/*` und `/health` erwarten `Authorization: Bearer <ADMIN_TOKEN>`.
+Alle Endpunkte außer `/api/v1/agent/*`, `/api/v1/auth/*` und `/health` erwarten eine Anmeldung: das
+Sitzungs-Cookie des Webinterfaces oder `Authorization: Bearer <ADMIN_TOKEN>`. Schreibende Anfragen mit
+Cookie brauchen zusätzlich den Header `X-Requested-With: lighthouse` (CSRF-Schutz).
 
 | Endpunkt | Zweck |
 |---|---|
@@ -140,7 +210,9 @@ Alle Endpunkte außer `/api/v1/agent/*` und `/health` erwarten `Authorization: B
 | `GET /api/v1/packages/versions?name=openssl` | Versionsverteilung |
 | `GET /api/v1/services?name=nginx`, `GET /api/v1/ports?port=443` | Wo läuft welcher Dienst |
 | `GET /api/v1/subnets`, `PATCH /api/v1/subnets/{id}`, `GET /api/v1/subnets/{id}/hosts` | Subnetze |
-| `POST /api/v1/hosts/{id}/revoke-token`, `DELETE /api/v1/hosts/{id}` | Verwaltung |
+| `POST /api/v1/hosts/{id}/revoke-token`, `DELETE /api/v1/hosts/{id}` | Verwaltung (Admin) |
+| `POST /api/v1/auth/login`, `/logout`, `GET /api/v1/auth/me`, `POST /api/v1/auth/password` | Anmeldung |
+| `GET/POST /api/v1/users`, `PATCH/DELETE /api/v1/users/{id}`, `DELETE /api/v1/users/{id}/sessions` | Benutzer (Admin) |
 
 ### Versionsbereiche
 

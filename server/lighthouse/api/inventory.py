@@ -8,11 +8,11 @@ from sqlmodel import select
 
 from ..models import Host, IpAddress, Package, Port, Service, Subnet
 from ..schemas.api import HostRead, PackageLocation, PortLocation, ServiceLocation, SubnetUpdate
-from ..security import SessionDep, require_admin
+from ..security import SessionDep, require_admin, require_user
 from ..services.versions import VersionSpec
 from ..services.versions import compare as compare_versions
 
-router = APIRouter(prefix="/api/v1", tags=["inventory"], dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/api/v1", tags=["inventory"], dependencies=[Depends(require_user)])
 
 
 def _active(stmt, include_inactive: bool):
@@ -170,7 +170,7 @@ def list_subnets(session: SessionDep):
     ]
 
 
-@router.patch("/subnets/{subnet_id}", response_model=Subnet)
+@router.patch("/subnets/{subnet_id}", response_model=Subnet, dependencies=[Depends(require_admin)])
 def update_subnet(subnet_id: int, body: SubnetUpdate, session: SessionDep):
     subnet = session.get(Subnet, subnet_id)
     if subnet is None:
