@@ -22,6 +22,7 @@ from ..models import (
 )
 from ..schemas.api import HostDetail, HostRead, StateAt
 from ..security import SessionDep, require_admin
+from .filters import contains_ci
 
 router = APIRouter(prefix="/api/v1/hosts", tags=["hosts"], dependencies=[Depends(require_admin)])
 
@@ -49,9 +50,10 @@ def list_hosts(
     session: SessionDep,
     kind: str | None = Query(None, description="host | container"),
     os_id: str | None = None,
+    os_version_id: str | None = None,
     include_inactive: bool = Query(False, description="also list removed containers"),
     parent_id: int | None = None,
-    q: str | None = Query(None, description="substring of hostname / container name"),
+    q: str | None = Query(None, description="substring of hostname, FQDN, container name or image"),
     offset: int = 0,
     limit: int = Query(200, le=1000),
 ):
@@ -60,13 +62,17 @@ def list_hosts(
         stmt = stmt.where(Host.kind == kind)
     if os_id:
         stmt = stmt.where(Host.os_id == os_id)
+    if os_version_id:
+        stmt = stmt.where(Host.os_version_id == os_version_id)
     if not include_inactive:
         stmt = stmt.where(Host.is_active == True)  # noqa: E712
     if parent_id is not None:
         stmt = stmt.where(Host.parent_id == parent_id)
     if q:
-        like = f"%{q}%"
-        stmt = stmt.where(Host.hostname.like(like) | Host.container_name.like(like))
+        stmt = stmt.where(
+            contains_ci(Host.hostname, q) | contains_ci(Host.fqdn, q)
+            | contains_ci(Host.container_name, q) | contains_ci(Host.image, q)
+        )
     stmt = stmt.order_by(Host.kind.desc(), Host.hostname, Host.container_name).offset(offset).limit(limit)
     return session.exec(stmt).all()
 

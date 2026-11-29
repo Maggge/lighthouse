@@ -17,7 +17,7 @@ uv run alembic upgrade head
 uv run uvicorn lighthouse.main:app --host 0.0.0.0 --port 8000
 ```
 
-API-Doku: `http://localhost:8000/docs`
+Webinterface: `http://localhost:8000/`, API-Doku: `http://localhost:8000/docs`
 
 Konfiguration über Umgebungsvariablen oder `.env`:
 
@@ -25,7 +25,7 @@ Konfiguration über Umgebungsvariablen oder `.env`:
 |---|---|
 | `LIGHTHOUSE_DATABASE_URL` | `sqlite:///./lighthouse.db` oder `mysql+pymysql://user:pw@host/lighthouse?charset=utf8mb4` |
 | `LIGHTHOUSE_ENROLLMENT_KEY` | Gemeinsamer Schlüssel, mit dem sich Agents einmalig registrieren |
-| `LIGHTHOUSE_ADMIN_TOKEN` | Bearer-Token für die Lese-/Admin-API (bis es ein Dashboard-Login gibt) |
+| `LIGHTHOUSE_ADMIN_TOKEN` | Bearer-Token für die Lese-/Admin-API und die Anmeldung im Webinterface |
 
 **MariaDB:** Die Datenbank leer anlegen (`CREATE DATABASE lighthouse`), dann `alembic upgrade head`.
 Die Tabellen werden mit `utf8mb4_bin` erzeugt. Eindeutige Schlüssel unterscheiden damit Groß- und
@@ -34,6 +34,25 @@ Kleinschreibung, wie in SQLite.
 **Schema ändern:** Modell in `server/lighthouse/models/` anpassen, dann
 `uv run alembic revision --autogenerate -m "…"` ausführen, die erzeugte Migration prüfen und
 `uv run alembic upgrade head` ausführen.
+
+## Webinterface
+
+`http://localhost:8000/` (leitet auf `/ui/` weiter). Anmeldung mit dem Admin-Token. Das Token bleibt im
+Browser gespeichert (localStorage), bis man sich abmeldet.
+
+- **Nodemap:** Subnetze, Hosts und Container als Graph. Ein Klick auf einen Knoten zeigt Details,
+  ein Doppelklick öffnet die Host-Seite. Docker-, Podman- und libvirt-Netze (`docker0`, `br-…`,
+  `podman…`, `virbr…`) haben auf jedem Host dieselben Adressen und werden deshalb pro Host als lokales
+  Netz (gestrichelt) gezeichnet, statt alle Docker-Hosts miteinander zu verbinden.
+- **Suche** (Taste `/`): Hosts, Container, Images, Betriebssysteme, Pakete, Dienste, IP-Adressen und
+  Ports. `openssl <3.0.15` springt direkt zur Paketsuche mit Versionsbereich.
+- **Pakete:** Installationen eines Pakets über alle Systeme mit Versionsverteilung.
+- **Hosts:** Liste mit Filtern (Typ, OS, Name/Image) und Detailseite mit Paketen, Diensten, Ports,
+  Adressen, Interfaces, Cronjobs, Einstellungen, Historie und Scans.
+
+Das Interface ist ohne Build-Schritt gebaut: Vue 3 und Cytoscape.js liegen unter
+`server/lighthouse/web/vendor/` und werden vom Server mit ausgeliefert, es braucht also weder Node.js
+noch Internetzugang. Die Seiten liegen in `server/lighthouse/web/js/views/`.
 
 ## Agent
 
@@ -63,6 +82,11 @@ Pakete in Containern (die Root-Dateisysteme werden über `/proc/<pid>/root` gele
 
 Unterstützt: dpkg (Debian/Ubuntu), rpm (RHEL/Rocky/Alma/Fedora), pacman (Arch), apk (Alpine).
 Paketmanager in Containern werden unabhängig vom Host erkannt.
+
+Ports auf `127.0.0.1`/`::1` im Ephemeral-Bereich des Kernels (`ip_local_port_range`, meist
+32768–60999) werden nicht gemeldet. IDEs, Language-Server und Browser öffnen dort bei jedem Start einen
+neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abschalten mit
+`ignore_ephemeral_loopback_ports = false`.
 
 ## Datenmodell
 
