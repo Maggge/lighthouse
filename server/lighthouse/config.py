@@ -62,6 +62,24 @@ class Settings(BaseSettings):
     # Devices not seen for this many days are hidden (map, lists).
     network_stale_days: int = 7
 
+    # --- Automatic updates (webhooks)
+    # Key for secrets stored in the database (webhook tokens …): a Fernet key
+    # (python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
+    # Empty = generated once into secret_key_file. Workers on other machines need the same key.
+    secret_key: str = ""
+    secret_key_file: str = "./lighthouse-secret.key"
+    # Default time zone of maintenance windows and of times in mails.
+    timezone: str = "Europe/Vienna"
+
+    # --- Mail (notifications, sent by lighthouse-worker). Empty smtp_host = no mails.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_timeout: int = 30
+    mail_from: str = "lighthouse@localhost"
+
     @property
     def entra_enabled(self) -> bool:
         return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)

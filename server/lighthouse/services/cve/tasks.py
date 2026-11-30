@@ -8,6 +8,7 @@ from sqlmodel import Session, select
 
 from ...models import FeedState, Host, utcnow
 from ...worker.registry import JobContext, PermanentError, task
+from ..remediation import planner
 from . import matcher, sync
 from .ecosystems import SOURCES, Target, target_for, target_key
 
@@ -97,6 +98,8 @@ def cve_match_host(ctx: JobContext) -> None:
         ctx.enqueue("cve.sync_ecosystem", {"base": target.base}, dedup_key=f"cve.sync_ecosystem:{target.base}",
                     priority=50)
     result = matcher.match_host(ctx.session, host)
+    # update runs of this target: obsolete before the window, verified after the update, new ones
+    planner.after_match(ctx.session, host)
     ctx.session.commit()
     name = host.container_name or host.hostname
     ctx.progress(f"{name}: {result.findings} Treffer" if result.target else f"{name}: nicht abgedeckt")

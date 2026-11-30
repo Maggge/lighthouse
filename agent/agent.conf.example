@@ -18,3 +18,6 @@ check_updates = true
 # Skip listening ports on 127.0.0.1/::1 in the kernel's ephemeral range (ip_local_port_range).
 # IDEs, language servers and browsers open those with a new random port on every start.
 ignore_ephemeral_loopback_ports = true
+# The poll timer (lighthouse-agent-poll.timer, every 5 minutes) asks the server whether it wants
+# a scan, e.g. to check an update Lighthouse triggered. false = only the daily scan.
+poll = true

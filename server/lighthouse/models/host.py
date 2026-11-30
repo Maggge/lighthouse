@@ -63,5 +63,8 @@ class Host(HostFactsBase, ContainerFieldsBase, table=True):
     token_hash: str | None = Field(default=None, max_length=64, unique=True)
     token_created_at: datetime | None = None
     token_revoked: bool = False
+    # Lighthouse wants a scan now (update verification, "Jetzt scannen"); the agent polls for it.
+    scan_requested_at: datetime | None = None
+    scan_request_reason: str | None = Field(default=None, max_length=255)
 
     notes: str | None = Field(default=None, max_length=1024)

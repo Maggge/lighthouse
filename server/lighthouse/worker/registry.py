@@ -65,7 +65,9 @@ def task(kind: str) -> Callable[[Handler], Handler]:
 def load_tasks() -> dict[str, Handler]:
     """Import all modules that define tasks."""
     from . import builtin  # noqa: F401
+    from ..services import mail  # noqa: F401
     from ..services.cve import tasks  # noqa: F401
+    from ..services.remediation import tasks as remediation_tasks  # noqa: F401
 
     return TASKS
 

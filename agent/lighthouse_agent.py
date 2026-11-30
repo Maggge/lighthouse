@@ -14,6 +14,7 @@ Standard library only, compatible with Python 3.6+ (RHEL/Rocky 8 platform-python
 import argparse
 import configparser
 import errno
+import fcntl
 import glob
 import gzip
 import ipaddress
@@ -36,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timezone
 
-AGENT_VERSION = "0.3.0"
+AGENT_VERSION = "0.4.0"
 DEFAULT_CONFIG = "/etc/lighthouse/agent.conf"
 
 log = logging.getLogger("lighthouse-agent")
@@ -52,6 +53,7 @@ DEFAULTS = {
     "scan_rootless_podman": "true",
     "check_updates": "true",
     "ignore_ephemeral_loopback_ports": "true",
+    "poll": "true",
 }
 
 UNIT_TYPES = ("service", "timer", "socket")
@@ -1235,6 +1237,45 @@ def register(client, cfg, facts):
 # =============================================================================== main
 
 
+def acquire_lock(path):
+    """Only one run at a time (daily timer, poll, manual start). Returns the open lock file,
+    or None if another run holds it."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fh = open(path, "a")
+    except OSError as exc:
+        log.warning("cannot create lock file %s: %s", path, exc)
+        return True  # don't prevent scanning because of the lock
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, OSError) as exc:
+        fh.close()
+        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return None
+        log.warning("cannot lock %s: %s", path, exc)
+        return True
+    return fh
+
+
+def scan_wanted(client, token):
+    """--poll: ask the server whether it wants a scan now (one small request)."""
+    try:
+        status, body = client.get("/api/v1/agent/poll", {"Authorization": "Bearer " + token})
+    except RuntimeError as exc:
+        log.debug("poll failed: %s", exc)
+        return False
+    if status == 401:
+        log.error("token rejected (revoked?)")
+        return False
+    if status != 200 or not isinstance(body, dict):
+        log.debug("poll: HTTP %s", status)  # 404: older server
+        return False
+    if body.get("scan"):
+        log.info("scan requested by the server%s", ": " + body["reason"] if body.get("reason") else "")
+        return True
+    return False
+
+
 def load_config(path, overrides):
     parser = configparser.ConfigParser(defaults=DEFAULTS)
     if path and os.path.exists(path):
@@ -1260,6 +1301,8 @@ def main(argv=None):
     ap.add_argument("--network-scan", metavar="CIDRS",
                     help="scan networks now (comma separated, or 'auto' for the host's own networks), "
                          "regardless of the setting in Lighthouse; also works with --dry-run")
+    ap.add_argument("--poll", action="store_true",
+                    help="only scan if the server asks for it (run every few minutes by a timer)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1272,11 +1315,20 @@ def main(argv=None):
     scan_containers = cfg.getboolean("scan_containers") and not args.no_containers
 
     client = token = None
+    lock = None
     if not args.dry_run:
         if not cfg["server_url"]:
             log.error("server_url not configured (%s or --server)", args.config)
             return 2
+        lock = acquire_lock(os.path.join(os.path.dirname(cfg["token_file"]) or ".", "agent.lock"))
+        if lock is None:
+            log.info("another run of the agent is in progress, nothing to do")
+            return 0
         client = Client(cfg)
+        if args.poll:
+            token = load_token(cfg["token_file"])
+            if not cfg.getboolean("poll") or token is None or not scan_wanted(client, token):
+                return 0  # not registered yet: the daily run registers
         token = None if args.reregister else load_token(cfg["token_file"])
         if token is None:
             # register before the (slow) collection, so the host shows up in Lighthouse right away

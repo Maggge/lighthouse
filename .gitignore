@@ -6,3 +6,6 @@ __pycache__/
 .env
 .pytest_cache/
 data/
+
+# key for secrets in the database (LIGHTHOUSE_SECRET_KEY_FILE)
+lighthouse-secret.key

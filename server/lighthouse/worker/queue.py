@@ -22,18 +22,22 @@ BACKOFF_BASE_S = 30
 
 
 def enqueue(session: Session, kind: str, payload: dict | None = None, *, dedup_key: str | None = None,
-            priority: int = 100, run_after: datetime | None = None, max_attempts: int = 5) -> Job:
+            priority: int = 100, run_after: datetime | None = None, max_attempts: int = 5,
+            reschedule: bool = False) -> Job:
     """Add a job (the caller commits, so it is part of the caller's transaction).
 
     With ``dedup_key`` nothing is added while a queued job with the same key exists;
-    that job is returned instead (moved forward if this request is more urgent)."""
+    that job is returned instead (moved forward if this request is more urgent, or moved to
+    ``run_after`` with ``reschedule``)."""
     now = utcnow()
     if dedup_key:
         existing = session.exec(
             select(Job).where(Job.dedup_key == dedup_key, Job.status == JobStatus.QUEUED)
         ).first()
         if existing is not None:
-            if run_after is None and as_utc(existing.run_after) > now:
+            if reschedule:
+                existing.run_after = run_after or now
+            elif run_after is None and as_utc(existing.run_after) > now:
                 existing.run_after = now
             existing.priority = min(existing.priority, priority)
             session.add(existing)
@@ -43,6 +47,11 @@ def enqueue(session: Session, kind: str, payload: dict | None = None, *, dedup_k
     session.add(job)
     session.flush()
     return job
+
+
+def cancel(session: Session, dedup_key: str) -> int:
+    """Remove queued (not yet started) jobs with this key. The caller commits."""
+    return session.exec(delete(Job).where(Job.dedup_key == dedup_key, Job.status == JobStatus.QUEUED)).rowcount or 0
 
 
 def kind_filter(patterns: list[str] | None):

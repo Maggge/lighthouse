@@ -12,7 +12,8 @@ from ..config import get_settings
 _PKG_DIR = Path(__file__).resolve().parent.parent
 # wheel: files copied into the package (see pyproject); source checkout: <repo>/agent
 AGENT_DIRS = (_PKG_DIR / "_agent", _PKG_DIR.parent.parent / "agent")
-AGENT_FILES = ("lighthouse_agent.py", "lighthouse-agent.service", "lighthouse-agent.timer", "agent.conf.example")
+AGENT_FILES = ("lighthouse_agent.py", "lighthouse-agent.service", "lighthouse-agent.timer",
+               "lighthouse-agent-poll.service", "lighthouse-agent-poll.timer", "agent.conf.example")
 _URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+(/[A-Za-z0-9._~%/\-]*)?$")
 
 
@@ -63,7 +64,11 @@ def render_install_script(base_url: str) -> str:
         write_units=_heredoc("/etc/systemd/system/lighthouse-agent.service", files["lighthouse-agent.service"],
                              "0644", "__LIGHTHOUSE_SERVICE__")
         + _heredoc("/etc/systemd/system/lighthouse-agent.timer", files["lighthouse-agent.timer"], "0644",
-                   "__LIGHTHOUSE_TIMER__"),
+                   "__LIGHTHOUSE_TIMER__")
+        + _heredoc("/etc/systemd/system/lighthouse-agent-poll.service", files["lighthouse-agent-poll.service"],
+                   "0644", "__LIGHTHOUSE_POLL_SERVICE__")
+        + _heredoc("/etc/systemd/system/lighthouse-agent-poll.timer", files["lighthouse-agent-poll.timer"], "0644",
+                   "__LIGHTHOUSE_POLL_TIMER__"),
     )
 
 
@@ -75,8 +80,8 @@ TEMPLATE = r"""#!/bin/sh
 #   curl -fsSL {server_url_comment}/api/v1/agent/install.sh | sudo sh -s -- <INSTALL_TOKEN>
 #
 # Installs the agent to /usr/local/lib/lighthouse, the config to /etc/lighthouse/agent.conf and
-# a daily systemd timer (cron on systems without systemd), then registers the host and runs the
-# first scan. Re-running it updates the agent; an existing config and registration are kept.
+# a daily systemd timer plus a 5-minute poll timer that scans when Lighthouse asks for it (cron on
+# systems without systemd), then registers the host and runs the first scan. Re-running it updates the agent; an existing config and registration are kept.
 #
 # Options: --no-scan   install only, do not run the first scan
 set -eu
@@ -147,7 +152,9 @@ main() {{
         SCHEDULER=systemd
 {write_units}        systemctl daemon-reload
         systemctl enable --now lighthouse-agent.timer >/dev/null 2>&1
+        systemctl enable --now lighthouse-agent-poll.timer >/dev/null 2>&1
         say "Daily scan: systemd timer lighthouse-agent.timer"
+        say "Scan on request (update checks): systemd timer lighthouse-agent-poll.timer, every 5 minutes"
     else
         SCHEDULER=cron
         CRON_DIR=/etc/cron.daily
@@ -157,6 +164,17 @@ main() {{
             "$PYTHON" "$LIB_DIR" "$CONF" > "$CRON_DIR/lighthouse-agent"
         chmod 0755 "$CRON_DIR/lighthouse-agent"
         say "Daily scan: $CRON_DIR/lighthouse-agent"
+        POLL_CMD="nice -n 10 $PYTHON $LIB_DIR/lighthouse_agent.py --config $CONF --poll >>/var/log/lighthouse-agent.log 2>&1"
+        if [ -d /etc/periodic/15min ]; then  # Alpine (busybox crond)
+            printf '#!/bin/sh\nexec %s\n' "$POLL_CMD" > /etc/periodic/15min/lighthouse-agent-poll
+            chmod 0755 /etc/periodic/15min/lighthouse-agent-poll
+            say "Scan on request (update checks): /etc/periodic/15min/lighthouse-agent-poll"
+        else
+            mkdir -p /etc/cron.d
+            printf '*/5 * * * * root %s\n' "$POLL_CMD" > /etc/cron.d/lighthouse-agent-poll
+            chmod 0644 /etc/cron.d/lighthouse-agent-poll
+            say "Scan on request (update checks): /etc/cron.d/lighthouse-agent-poll, every 5 minutes"
+        fi
     fi
 
     if [ "$RUN_SCAN" -eq 0 ]; then

@@ -157,3 +157,44 @@ export function findingPackage(r) {
     installed: versions.length === 1 ? versions[0] : r.installed_version,
   };
 }
+
+// ---------------------------------------------------------------- update runs
+
+export function runsChanged() {
+  window.dispatchEvent(new Event("lighthouse:runs-changed"));
+}
+
+export const RUN_STATUS = {
+  pending_approval: { label: "Freigabe nötig", cls: "warn" },
+  scheduled: { label: "Geplant", cls: "accent" },
+  running: { label: "Läuft", cls: "accent" },
+  verifying: { label: "Wird geprüft", cls: "accent" },
+  verified: { label: "Behoben", cls: "ok" },
+  partial: { label: "Teilweise behoben", cls: "warn" },
+  failed: { label: "Fehlgeschlagen", cls: "danger" },
+  obsolete: { label: "Hinfällig", cls: "" },
+  cancelled: { label: "Abgebrochen", cls: "" },
+};
+
+export const RunStatusBadge = {
+  props: { status: String },
+  template: `<span class="badge run-status" :class="[info.cls, 'run-' + status]"><span v-if="live" class="pulse"></span>{{ info.label }}</span>`,
+  computed: {
+    info() { return RUN_STATUS[this.status] || { label: this.status, cls: "" }; },
+    live() { return this.status === "running" || this.status === "verifying"; },
+  },
+};
+
+const weekdayFmt = new Intl.DateTimeFormat("de-AT", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+/** "Di., 02.12., 22:00" - or "sofort" if due. */
+export function fmtWhen(value, timeZone) {
+  if (!value) return "–";
+  const d = new Date(value);
+  if (d.getTime() <= Date.now() + 60_000) return "sofort";
+  try {
+    return new Intl.DateTimeFormat("de-AT", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone }).format(d);
+  } catch {
+    return weekdayFmt.format(d);
+  }
+}

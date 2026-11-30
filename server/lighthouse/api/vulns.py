@@ -13,19 +13,23 @@ from sqlmodel import Session, select
 
 from ..models import (
     Cve,
-    Package,
     FeedState,
     Host,
     HostKind,
+    ItemState,
     Job,
     JobStatus,
+    Remediation,
+    RemediationItem,
+    RemediationStatus,
     Severity,
     VulnFinding,
     VulnRecord,
     VulnRecordCve,
 )
 from ..security import SessionDep, require_admin, require_user
-from ..services.cve.ecosystems import package_key, target_for
+from ..services.cve.binaries import BinaryPackage, binaries_for
+from ..services.cve.ecosystems import target_for
 from ..worker import queue
 from .filters import contains_ci
 
@@ -65,41 +69,6 @@ def _finding_filters(stmt, severity: str | None, fixable: bool | None, kev: bool
     if kind:
         stmt = stmt.where(Host.kind == kind)
     return stmt
-
-
-class BinaryPackage(BaseModel):
-    """Installed package as the package manager shows it (apt list, rpm -q, apk info)."""
-
-    name: str
-    version: str
-
-
-def binaries_for(session: Session, findings: list[tuple[int, str, str]]) -> dict[tuple[int, str], list[BinaryPackage]]:
-    """(host_id, matched package, manager) -> installed binary packages behind it.
-
-    Debian/Ubuntu/Alpine data is per source package (e.g. "brotli"); installed are binary
-    packages built from it ("libbrotli1"). For RPM the matched package is the binary itself."""
-    wanted = {(h, p) for h, p, _m in findings}
-    if not wanted:
-        return {}
-    host_ids = sorted({h for h, _p in wanted})
-    names = sorted({p for _h, p in wanted})
-    result: dict[tuple[int, str], list[BinaryPackage]] = {}
-    for i in range(0, len(names), 500):
-        chunk = names[i:i + 500]
-        rows = session.exec(
-            select(Package.host_id, Package.manager, Package.name, Package.version, Package.source_name,
-                   Package.source_version)
-            .where(Package.host_id.in_(host_ids), or_(Package.source_name.in_(chunk), Package.name.in_(chunk)))
-            .order_by(Package.name)
-        ).all()
-        for host_id, manager, name, version, source_name, source_version in rows:
-            key = (host_id, package_key(manager, name, version, source_name, source_version)[0])
-            if key in wanted:
-                lst = result.setdefault(key, [])
-                if not any(b.name == name and b.version == version for b in lst):
-                    lst.append(BinaryPackage(name=name, version=version))
-    return result
 
 
 # --------------------------------------------------------------------------- overview
@@ -276,6 +245,12 @@ def vulns_per_host(session: SessionDep):
 # --------------------------------------------------------------------------- per host
 
 
+class PlannedRun(BaseModel):
+    id: int
+    status: str
+    planned_for: datetime
+
+
 class HostFinding(BaseModel):
     cve_id: str
     package: str  # name used for matching: source package for dpkg/apk
@@ -288,6 +263,17 @@ class HostFinding(BaseModel):
     cvss_score: float | None
     summary: str | None
     first_seen: datetime
+    remediation: PlannedRun | None = None  # update run that is meant to fix it
+
+
+def _runs_for(session: Session, host_id: int) -> dict[tuple[str, str], PlannedRun]:
+    rows = session.exec(
+        select(RemediationItem.cve_id, RemediationItem.package, Remediation)
+        .join(Remediation, Remediation.id == RemediationItem.remediation_id)
+        .where(Remediation.host_id == host_id, Remediation.status.in_(RemediationStatus.ACTIVE),
+               RemediationItem.state == ItemState.OPEN)
+    ).all()
+    return {(c, p): PlannedRun(id=r.id, status=r.status, planned_for=r.planned_for) for c, p, r in rows}
 
 
 @router.get("/hosts/{host_id}/vulns", response_model=list[HostFinding])
@@ -318,11 +304,13 @@ def host_vulns(
                       VulnFinding.cve_id.desc()).offset(offset).limit(limit)
     ).all()
     binaries = binaries_for(session, [(f.host_id, f.package, f.manager) for f, _c in rows])
+    runs = _runs_for(session, host_id)
     return [HostFinding(
         cve_id=f.cve_id, package=f.package, binaries=binaries.get((f.host_id, f.package), []),
         manager=f.manager, installed_version=f.installed_version,
         fixed_version=f.fixed_version, severity=f.severity, kev=bool(c and c.kev),
         cvss_score=c.cvss_score if c else None, summary=c.summary if c else None, first_seen=f.first_seen,
+        remediation=runs.get((f.cve_id, f.package)),
     ) for f, c in rows]
 
 

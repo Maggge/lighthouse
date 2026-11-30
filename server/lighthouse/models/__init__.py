@@ -7,11 +7,25 @@ from .host import Host, HostKind
 from .jobs import Job, JobSchedule, JobStatus, Worker
 from .netscan import DiscoveredDevice, NetworkScanConfig
 from .network import IpAddress, NetworkInterface, Port, Subnet
+from .remediation import (
+    AppSetting, ItemState, MaintenanceWindow, PolicyMode, Remediation, RemediationEvent, RemediationItem,
+    RemediationStatus, UpdatePolicy, UpdateWebhook,
+)
 from .software import CronJob, HostSetting, Package, Service
 from .user import AuthSource, Role, User, UserSession
 from .vuln import Cve, FeedState, Severity, VulnAffected, VulnFinding, VulnRecord, VulnRecordCve
 
 __all__ = [
+    "AppSetting",
+    "ItemState",
+    "MaintenanceWindow",
+    "PolicyMode",
+    "Remediation",
+    "RemediationEvent",
+    "RemediationItem",
+    "RemediationStatus",
+    "UpdatePolicy",
+    "UpdateWebhook",
     "AuthSource",
     "ChangeAction",
     "ChangeEvent",

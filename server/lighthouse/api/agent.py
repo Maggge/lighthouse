@@ -137,3 +137,10 @@ def agent_config(host: AgentHostDep, session: SessionDep) -> dict:
             "ports": json.loads(cfg.ports) if cfg else [],
         },
     }
+
+
+@router.get("/poll")
+def agent_poll(host: AgentHostDep) -> dict:
+    """Cheap check every few minutes (agent --poll): does Lighthouse want a scan right now?
+    (Verification after an update, "Jetzt scannen".) Changes nothing."""
+    return {"scan": host.scan_requested_at is not None, "reason": host.scan_request_reason}

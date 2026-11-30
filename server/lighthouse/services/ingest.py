@@ -435,6 +435,12 @@ def ingest_report(session: Session, host: Host, report: ScanReport) -> tuple[Sca
 
     host.last_seen = ctx.now
     host.last_scan_id = scan.id
+    if host.scan_requested_at is not None:
+        # the request is fulfilled by a scan that started after it
+        started = scan.received_at - timedelta(milliseconds=scan.duration_ms or 0)
+        if started >= as_utc(host.scan_requested_at):
+            host.scan_requested_at = None
+            host.scan_request_reason = None
     host.is_active = True
     scan.change_count = ctx.change_count
     if report.network_scan is not None:

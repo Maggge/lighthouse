@@ -10,6 +10,8 @@ import MapView from "./views/map.js";
 import PackagesView from "./views/packages.js";
 import SearchView from "./views/search.js";
 import ServicesView from "./views/services.js";
+import UpdateRunView from "./views/update-run.js";
+import UpdatesView from "./views/updates.js";
 import UsersView from "./views/users.js";
 import VulnView from "./views/vuln.js";
 import VulnsView from "./views/vulns.js";
@@ -23,6 +25,8 @@ const VIEWS = {
   host: HostView,
   vulns: VulnsView,
   vuln: VulnView,
+  updates: UpdatesView,
+  update: UpdateRunView,
   users: UsersView,
   account: AccountView,
 };
@@ -43,6 +47,8 @@ const App = {
           <a href="#/hosts" :class="{active: route.name === 'hosts' || route.name === 'host'}">Hosts</a>
           <a href="#/packages" :class="{active: route.name === 'packages'}">Pakete</a>
           <a href="#/vulns" :class="{active: route.name === 'vulns' || route.name === 'vuln'}">Schwachstellen</a>
+          <a href="#/updates" :class="{active: route.name === 'updates' || route.name === 'update'}">Updates<span
+             v-if="pendingApprovals" class="nav-count" :title="pendingApprovals + ' Update(s) warten auf Freigabe'">{{ pendingApprovals }}</span></a>
           <a v-if="admin" href="#/users" :class="{active: route.name === 'users'}">Benutzer</a>
         </nav>
         <form class="topsearch" @submit.prevent="submitSearch" role="search">
@@ -67,7 +73,7 @@ const App = {
       </main>
     </template>`,
   data() {
-    return { checking: true, session, route, q: "", summary: null };
+    return { checking: true, session, route, q: "", summary: null, pendingApprovals: 0 };
   },
   computed: {
     view() {
@@ -85,18 +91,25 @@ const App = {
     viewKey() {
       if (route.name === "host") return `host-${route.params.id}`;
       if (route.name === "vuln") return `vuln-${route.params.id}`;
+      if (route.name === "update") return `update-${route.params.id}`;
       return route.name;
     },
   },
   watch: {
     "route.query.q": { immediate: true, handler(v) { if (route.name === "search") this.q = v || ""; } },
-    "route.name"(name) { if (name !== "search") this.q = ""; },
+    "route.name"(name) {
+      if (name !== "search") this.q = "";
+      if (session.user) this.loadApprovals();
+    },
     "session.user"(user) { if (!user) this.summary = null; },
   },
   mounted() { this.observeTopbar(); },
   updated() { this.observeTopbar(); },
   created() {
     onUnauthorized(() => { session.user = null; });
+    // runs planned/approved somewhere: update the "Freigabe nötig" counter in the navigation
+    window.addEventListener("lighthouse:runs-changed", () => { if (session.user) this.loadApprovals(); });
+    setInterval(() => { if (session.user && !document.hidden) this.loadApprovals(); }, 60_000);
     this.checkSession();
     window.addEventListener("keydown", (e) => {
       const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName);
@@ -113,6 +126,10 @@ const App = {
     ago,
     async loadSummary() {
       try { this.summary = await api("/summary"); } catch { this.summary = null; }
+      this.loadApprovals();
+    },
+    async loadApprovals() {
+      try { this.pendingApprovals = (await api("/remediations/summary")).pending_approval; } catch { this.pendingApprovals = 0; }
     },
     async checkSession() {
       try {

@@ -1,0 +1,17 @@
+[Unit]
+Description=Lighthouse: scan when the server asks for it
+Documentation=file:///usr/local/lib/lighthouse/README.md
+Wants=network-online.target
+After=network-online.target docker.service podman.socket
+
+[Service]
+Type=oneshot
+# Asks the server (one small request) whether a scan is wanted, e.g. to verify an update
+# triggered by Lighthouse; only then the full scan runs.
+ExecStart=/usr/bin/env python3 /usr/local/lib/lighthouse/lighthouse_agent.py --config /etc/lighthouse/agent.conf --poll
+StateDirectory=lighthouse
+StateDirectoryMode=0700
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+PrivateTmp=yes

@@ -170,7 +170,7 @@ abstimmen.
 ## Worker
 
 Länger laufende Arbeit erledigt `lighthouse-worker`, nicht der Webserver: CVE-Daten laden und Hosts
-abgleichen, später auch Mail-Benachrichtigungen. Die Aufgaben (Jobs) liegen in einer Tabelle der
+abgleichen, Updates auslösen und prüfen, Mails verschicken. Die Aufgaben (Jobs) liegen in einer Tabelle der
 vorhandenen Datenbank, es braucht also keine zusätzliche Infrastruktur.
 
 ```bash
@@ -234,6 +234,110 @@ uv run lighthouse-admin cve-sync --wait      # jetzt aktualisieren und warten
 uv run lighthouse-admin cve-sync --full      # alles neu laden
 ```
 
+## Automatische Updates
+
+Lighthouse kann pro Host oder Container ein Update anstoßen, z. B. eine GitLab-Pipeline oder ein
+AWX-Job-Template. Es plant das Update in Wartungsfenstern und prüft danach mit einem frischen Scan, ob
+die Lücken wirklich weg sind. Eingerichtet wird es unter *Updates* (Webhooks, Wartungsfenster,
+Benachrichtigungen) und auf der Host-Seite (Karte *Automatische Updates*).
+
+**Ablauf eines Laufs:**
+
+```
+Lücke mit Fix ≥ Schwelle ─► geplant fürs nächste Wartungsfenster   (Modus „Mit Freigabe“: wartet auf einen Admin)
+  60 Min. vorher:    Vorab-Scan anfordern ─► händisch schon behoben? ─► „hinfällig“, kein Aufruf
+  Fensterbeginn:     Webhook aufrufen ─► Pipeline läuft
+  Pipeline fertig:   Callback ─► Lighthouse fordert einen Scan an ─► der Agent scannt (Poll alle 5 Min.)
+  Ergebnis:          „behoben“, „teilweise behoben“ oder „fehlgeschlagen“
+```
+
+- **Modus pro Host/Container:**
+  - *Aus*: nur manuell über *Update jetzt auslösen* bzw. *Im nächsten Fenster*.
+  - *Mit Freigabe*: Lighthouse plant, ein Admin gibt frei.
+  - *Automatisch*: Lighthouse löst selbst aus.
+- **Was geplant wird:** Automatisch werden nur Lücken eingeplant, für die die Distribution schon einen
+  Fix hat, ab der eingestellten Schwere. Aktiv ausgenutzte Lücken (KEV) kommen optional immer dazu und
+  laufen auf Wunsch sofort statt erst im Fenster.
+- **Ein Lauf pro Ziel:** Neue Lücken kommen in den noch nicht gestarteten Lauf dazu. Ein Webhook-Aufruf
+  bekommt alle Pakete des Ziels.
+- **Hinfällig:** Ist eine Lücke vor dem Start schon behoben (händisches Update, unattended-upgrades),
+  fällt sie aus dem Lauf. Ist nichts mehr übrig, entfällt der Lauf.
+- **Keine Endlosschleife:** Was mit derselben Fix-Version fehlgeschlagen ist oder abgebrochen wurde,
+  wird nicht noch einmal automatisch geplant. Dafür gibt es *Erneut versuchen*.
+- **Verpasstes Fenster:** Lief zum Fensterbeginn kein Worker, wird der Lauf ins nächste Fenster
+  verschoben und nicht außerhalb ausgelöst.
+- **Container:** Container haben eine eigene Richtlinie, meist mit einem anderen Webhook (Image neu bauen,
+  `docker compose pull`). Den Scan führt der Agent des Hosts aus.
+
+### Webhooks
+
+Ein Webhook ist ein HTTP-Aufruf mit Platzhaltern in URL, Headern und Body. Werte, die pro Host verschieden
+sind, z. B. eine GitLab-Projekt-ID oder ein Trigger-Token, werden als **Variablen** definiert und in der
+Richtlinie des Hosts gesetzt (`{{ vars.project_id }}`). Vorlagen gibt es für GitLab-Pipeline-Trigger,
+AWX/AAP-Job-Templates und eigene JSON-Endpunkte.
+
+| Platzhalter | Inhalt |
+|---|---|
+| `host.hostname`, `host.fqdn`, `host.ips`, `host.os` | Rechner mit dem Agent (bei Containern der Host) |
+| `container.name`, `.image`, `.runtime` | nur bei Containern, sonst leer |
+| `target.name` | `web01` bzw. `web01/app` |
+| `packages`, `source_packages`, `cves`, `items` | zu aktualisierende Pakete, CVEs, Details pro Lücke |
+| `callback.url`, `callback.token` | Rückmeldung (siehe unten) |
+| `remediation.id`, `remediation.url`, `test`, `vars.*` | Lauf, Testaufruf, Variablen |
+
+- **JSON-Body:** Ein Feld, das nur aus einem Platzhalter besteht, bekommt den echten Wert, z. B. eine Liste.
+  Platzhalter sind dabei nie Teil des JSON-Quelltexts, Werte können die Struktur also nicht verändern.
+- **Filter:** Sie machen Text daraus: `| join` (mit Leerzeichen), `| csv`, `| lines`, `| json` und `| text`.
+  GitLab erwartet bei `variables` nur Text, also z. B. `"{{ packages | join }}"`.
+- **Geheimnisse:** Geheime Header und Variablen werden verschlüsselt gespeichert, nie angezeigt und in
+  Vorschau und Protokoll maskiert. Der Schlüssel kommt aus `LIGHTHOUSE_SECRET_KEY` (ein Fernet-Schlüssel).
+  Ohne ihn erzeugt Lighthouse beim ersten Gebrauch `./lighthouse-secret.key`. Worker auf anderen Rechnern
+  brauchen denselben Schlüssel. Geht er verloren, müssen die Geheimnisse neu eingegeben werden.
+- **Vorschau und Test:** *Vorschau* zeigt den fertigen Aufruf für einen Host. *Test senden* ruft den
+  Webhook wirklich auf, mit `test = true` und ohne Callback-Token.
+
+### Rückmeldung (Callback)
+
+Mit *Pipeline meldet sich zurück* bekommt jeder Aufruf eine Callback-URL und ein Einmal-Token. Am Ende
+ruft die Pipeline diese URL auf. Dann fordert Lighthouse einen Scan an, und der Agent scannt bei seiner
+nächsten Abfrage (alle 5 Minuten).
+
+```bash
+curl -X POST "$LH_CALLBACK_URL" -H "Authorization: Bearer $LH_CALLBACK_TOKEN" \
+  -H "Content-Type: application/json" -d '{"status": "success", "url": "'"$CI_PIPELINE_URL"'"}'
+# status: running (optional), success oder failed (+ "message")
+```
+
+- **Beispiele:** Für GitLab CI (`after_script` mit `$CI_JOB_STATUS`) und Ansible (`uri`-Modul) stehen
+  sie im Webhook-Editor.
+- **Ohne Callback:** Der Scan wird nach einer festen Wartezeit angefordert.
+- **Frist:** Kommt bis zur eingestellten Frist (Standard 2 Stunden) keine Rückmeldung oder kein Scan,
+  gilt der Lauf als fehlgeschlagen.
+
+Dazu braucht der Agent ab Version 0.4.0 den Poll-Timer `lighthouse-agent-poll.timer`, den der
+Installer einrichtet. Er stellt alle 5 Minuten eine kleine Anfrage an `GET /api/v1/agent/poll` und
+scannt nur, wenn Lighthouse es verlangt. Ohne systemd übernimmt das `/etc/cron.d/lighthouse-agent-poll`
+bzw. auf Alpine `/etc/periodic/15min`. In `agent.conf` lässt sich der Poll mit `poll = false`
+abschalten. Ältere Agents prüfen das Update erst beim täglichen Scan. Der Button *Jetzt scannen* auf der
+Host-Seite nutzt denselben Weg.
+
+### Benachrichtigungen
+
+Wird ein Update geplant, das Lücken ab der eingestellten Schwelle enthält, geht sofort eine Mail an die
+Empfängerliste unter *Updates → Benachrichtigungen*. Sie enthält den geplanten Zeitpunkt, die CVEs und
+Pakete und kommt auch, wenn das Update noch auf Freigabe wartet. Als Schwelle stehen zur Wahl:
+*Kritisch*, *Kritisch oder KEV* (Standard), *Hoch oder höher* und *Hoch oder höher oder KEV*. Wird ein
+Lauf verschoben, kommt eine kurze Mail mit der neuen Zeit. Verschickt werden die Mails vom Worker
+(Job `mail.send`, mit Wiederholungen).
+
+| Variable | Bedeutung |
+|---|---|
+| `LIGHTHOUSE_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD` | Mailserver; ohne Host keine Mails |
+| `LIGHTHOUSE_SMTP_SECURITY` | `starttls` (Standard), `ssl` oder `none` |
+| `LIGHTHOUSE_MAIL_FROM` | Absender |
+| `LIGHTHOUSE_TIMEZONE` | Zeitzone für Wartungsfenster und Mails (Standard `Europe/Vienna`) |
+| `LIGHTHOUSE_PUBLIC_URL` | für Links in Mails und die Callback-URL; sonst die URL, mit der ein Admin Lighthouse zuletzt geöffnet hat |
+
 ## Agent
 
 Im Webinterface unter *Hosts → Host hinzufügen* den Befehl kopieren und auf dem neuen Host ausführen:
@@ -244,8 +348,9 @@ curl -fsSL https://lighthouse.example.org/api/v1/agent/install.sh | sudo sh -s -
 
 - **Was der Befehl macht:** Er installiert den Agent nach `/usr/local/lib/lighthouse`, legt
   `/etc/lighthouse/agent.conf` an und richtet einen täglichen systemd-Timer ein (ohne systemd:
-  `/etc/cron.daily` bzw. `/etc/periodic/daily` auf Alpine). Danach registriert sich der Host und
-  startet den ersten Scan.
+  `/etc/cron.daily` bzw. `/etc/periodic/daily` auf Alpine). Dazu kommt ein Poll-Timer, der alle 5 Minuten
+  fragt, ob Lighthouse einen Scan möchte (siehe [Automatische Updates](#automatische-updates)). Danach
+  registriert sich der Host und startet den ersten Scan.
 - **Live-Status:** Der Dialog zeigt, sobald sich der Host registriert und der erste Scan angekommen ist.
 - **Das Token `lhe_…`:** Es gilt 1 Stunde bis 7 Tage für beliebig viele Hosts und lässt sich im Dialog
   sperren. Nach der Registrierung entfernt der Installer es aus der Config, ab dann meldet sich der Host
@@ -317,6 +422,10 @@ neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abscha
 | `job`, `job_schedule`, `worker` | Job-Queue, wiederkehrende Jobs, aktive Worker |
 | `network_scan_config` | Netzwerkscan pro Host: aktiv, Netze, Ports, Ergebnis des letzten Laufs |
 | `discovered_device` | Gefundene Geräte pro Subnetz: IP, MAC, DNS-Name, offene Ports, Name/ausgeblendet |
+| `update_webhook`, `maintenance_window` | Webhooks (Templates, verschlüsselte Geheimnisse, Variablen) und Wartungsfenster |
+| `update_policy` | Pro Host/Container: Modus, Webhook + Variablenwerte, Fenster, Schwelle |
+| `remediation`, `remediation_item`, `remediation_event` | Update-Läufe: Status, Lücken mit Ergebnis, Protokoll |
+| `app_setting` | Einstellungen aus dem Webinterface (Benachrichtigungen) |
 
 ### Historie
 
@@ -369,7 +478,15 @@ Cookie brauchen zusätzlich den Header `X-Requested-With: lighthouse` (CSRF-Schu
 | `GET /api/v1/jobs`, `/jobs/status`, `POST /api/v1/jobs/{id}/retry` | Job-Queue (Admin) |
 | `GET`/`PUT /api/v1/hosts/{id}/network-scan` | Netzwerkscan eines Hosts: Einstellungen (PUT: Admin) und letztes Ergebnis |
 | `GET /api/v1/devices?unknown_only=true`, `PATCH`/`DELETE /api/v1/devices/{id}` | Gefundene Geräte; benennen/ausblenden (Admin) |
-| `GET /api/v1/agent/config` | Einstellungen für den Agent (Host-Token) |
+| `GET /api/v1/agent/config`, `GET /api/v1/agent/poll` | Einstellungen für den Agent; will Lighthouse einen Scan? (Host-Token) |
+| `GET`/`POST`/`PUT`/`DELETE /api/v1/update-webhooks`, `POST …/{id}/preview`, `…/{id}/test` | Webhooks (schreibend: Admin) |
+| `GET`/`POST`/`PUT`/`DELETE /api/v1/maintenance-windows` | Wartungsfenster mit den nächsten Terminen |
+| `GET`/`PUT /api/v1/hosts/{id}/update-policy` | Update-Richtlinie eines Hosts/Containers, laufende und letzte Läufe |
+| `POST /api/v1/hosts/{id}/remediations` (`{"when": "now"\|"window", "cves": […]}`), `POST …/request-scan` | Update manuell planen/auslösen, Scan anfordern (Admin) |
+| `GET /api/v1/remediations?status=open\|approval\|failed`, `GET /api/v1/remediations/{id}` | Update-Läufe mit Lücken und Protokoll |
+| `POST /api/v1/remediations/{id}/approve`, `/cancel`, `/retry` | Freigeben, abbrechen, erneut versuchen (Admin) |
+| `POST /api/v1/remediations/{id}/callback` | Rückmeldung der Pipeline (`Bearer lhr_…` aus dem Webhook) |
+| `GET`/`PUT /api/v1/notifications`, `POST …/test` | Empfänger und Schwelle der Mails, Testmail (Admin) |
 
 ### Versionsbereiche
 

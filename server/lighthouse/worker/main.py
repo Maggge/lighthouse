@@ -41,6 +41,7 @@ def ensure_default_schedules(session: Session) -> None:
     hours = settings.cve_sync_hours
     queue.ensure_schedule(session, "cve.sync", "cve.sync", interval_seconds=max(1, hours) * 3600, enabled=hours > 0)
     queue.ensure_schedule(session, "jobs.cleanup", "jobs.cleanup", interval_seconds=24 * 3600)
+    queue.ensure_schedule(session, "remediation.sweep", "remediation.sweep", interval_seconds=15 * 60)
 
 
 class WorkerProcess:

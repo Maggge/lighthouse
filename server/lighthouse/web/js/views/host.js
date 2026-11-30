@@ -3,9 +3,10 @@
 import { api, isAdmin, send } from "../api.js";
 import { go, href, route } from "../router.js";
 import NetworkScanCard from "./network-scan-card.js";
+import UpdatePolicyCard from "./update-policy-card.js";
 import {
-  ago, findingPackage, fmtDate, fmtNumber, hostTitle, KevBadge, KindBadge, OsBadge, Pager, SEVERITY_ORDER, SeverityBadge, severityLabel,
-  stateClass,
+  ago, findingPackage, fmtDate, fmtNumber, fmtWhen, hostTitle, KevBadge, KindBadge, OsBadge, Pager, RUN_STATUS, SEVERITY_ORDER,
+  SeverityBadge, severityLabel, stateClass,
 } from "../util.js";
 
 const TABS = [
@@ -22,6 +23,7 @@ const TABS = [
           return r.fixed_version ? `${installed} → ${r.fixed_version}` : `${installed} · noch kein Fix`;
         },
       },
+      { key: "remediation", label: "Update", run: true },
       {
         key: "summary", label: "Beschreibung", cls: "muted small desc",
         value: (r) => (r.summary && r.summary.length > 140 ? `${r.summary.slice(0, 140)}…` : r.summary),
@@ -177,6 +179,8 @@ const InventoryTab = {
                 <template v-else-if="c.badge"><span class="badge" :class="stateClass(value(c, r))" v-if="value(c, r)">{{ value(c, r) }}</span>
                   <span v-if="c.sub && c.sub(r)" class="muted small"> {{ c.sub(r) }}</span></template>
                 <span v-else-if="c.action" :class="'action-' + r.action">{{ actionLabel(r.action) }}</span>
+                <template v-else-if="c.run"><a v-if="r.remediation" :href="runHref(r.remediation.id)" class="badge nowrap"
+                  :class="runStatus(r.remediation.status).cls">{{ runText(r.remediation) }}</a></template>
                 <template v-else>{{ value(c, r) }}</template>
               </td>
             </tr>
@@ -206,6 +210,15 @@ const InventoryTab = {
     },
     actionLabel(a) { return ACTION_LABEL[a] || a; },
     cveHref(id) { return href(`/vulns/${id}`); },
+    runHref(id) { return href(`/updates/${id}`); },
+    runStatus(status) { return RUN_STATUS[status] || { label: status, cls: "" }; },
+    runText(run) {
+      if (run.status === "scheduled" || run.status === "pending_approval") {
+        const when = fmtWhen(run.planned_for);
+        return run.status === "pending_approval" ? `Freigabe nötig · ${when}` : `geplant ${when}`;
+      }
+      return this.runStatus(run.status).label;
+    },
     findingPackage,
     page(offset) { this.offset = offset; this.load(); },
     async load() {
@@ -231,7 +244,7 @@ const InventoryTab = {
 };
 
 export default {
-  components: { OsBadge, KindBadge, InventoryTab, SeverityBadge, NetworkScanCard },
+  components: { OsBadge, KindBadge, InventoryTab, SeverityBadge, NetworkScanCard, UpdatePolicyCard },
   template: `
     <div class="page">
       <div v-if="error" class="error">{{ error }}</div>
@@ -305,6 +318,7 @@ export default {
           </div>
         </div>
 
+        <UpdatePolicyCard v-if="host.is_active" :host-id="host.id" :kind="host.kind" @changed="tabVersion++" />
         <NetworkScanCard v-if="host.kind === 'host'" :host-id="host.id" />
 
         <div class="card card-body" style="margin-bottom:16px" v-if="host.containers && host.containers.length">
@@ -327,12 +341,12 @@ export default {
               {{ t.label }}<span class="count" v-if="count(t) !== null">{{ fmt(count(t)) }}</span>
             </button>
           </div>
-          <InventoryTab :key="activeTab" :host-id="host.id" :tab="currentTab" />
+          <InventoryTab :key="activeTab + tabVersion" :host-id="host.id" :tab="currentTab" />
         </div>
       </template>
     </div>`,
   data() {
-    return { host: null, parent: null, error: null, notice: null, busy: false, tabs: TABS };
+    return { host: null, parent: null, error: null, notice: null, busy: false, tabs: TABS, tabVersion: 0 };
   },
   computed: {
     activeTab() {

@@ -290,3 +290,81 @@ def test_local_address_for():
 
     assert agent.local_address_for(ipaddress.ip_network("127.0.0.0/24")) == "127.0.0.1"
     assert agent.local_address_for(ipaddress.ip_network("192.0.2.0/24")) is None  # TEST-NET: not ours
+
+
+class FakeServer:
+    """Stands in for agent.Client: answers poll/config/scan, records the calls."""
+
+    def __init__(self, wants_scan):
+        self.wants_scan = wants_scan
+        self.calls = []
+
+    def __call__(self, cfg):
+        return self
+
+    def get(self, path, headers, attempts=1):
+        self.calls.append(("GET", path))
+        if path == "/api/v1/agent/poll":
+            return 200, {"scan": self.wants_scan, "reason": "Prüfung von Update #7"}
+        return 200, {"network_scan": {"enabled": False}}
+
+    def post(self, path, payload, headers):
+        self.calls.append(("POST", path))
+        return 200, {"scan_id": 1, "change_count": 0, "changes": {}}
+
+
+@pytest.fixture
+def agent_conf(tmp_path, monkeypatch):
+    token = tmp_path / "state" / "token"
+    token.parent.mkdir()
+    token.write_text("lh_test\n")
+    conf = tmp_path / "agent.conf"
+    conf.write_text(f"[agent]\nserver_url = https://lighthouse.test\ntoken_file = {token}\n")
+    collected = []
+    monkeypatch.setattr(agent, "build_report", lambda cfg, containers: collected.append(1) or {
+        "packages": [], "services": [], "containers": [], "errors": {}, "duration_ms": 1})
+    return str(conf), collected
+
+
+@pytest.mark.parametrize("wants_scan", [False, True])
+def test_poll_scans_only_on_request(agent_conf, monkeypatch, wants_scan):
+    conf, collected = agent_conf
+    server = FakeServer(wants_scan)
+    monkeypatch.setattr(agent, "Client", server)
+    assert agent.main(["-c", conf, "--poll"]) == 0
+    if wants_scan:
+        assert collected == [1] and ("POST", "/api/v1/agent/scan") in server.calls
+    else:
+        assert collected == [] and server.calls == [("GET", "/api/v1/agent/poll")]
+
+
+def test_poll_can_be_disabled(agent_conf, monkeypatch):
+    conf, collected = agent_conf
+    with open(conf, "a") as fh:
+        fh.write("poll = false\n")
+    server = FakeServer(True)
+    monkeypatch.setattr(agent, "Client", server)
+    assert agent.main(["-c", conf, "--poll"]) == 0
+    assert server.calls == [] and collected == []
+
+
+def test_lock_prevents_parallel_runs(agent_conf, monkeypatch, tmp_path):
+    conf, collected = agent_conf
+    server = FakeServer(True)
+    monkeypatch.setattr(agent, "Client", server)
+    held = agent.acquire_lock(str(tmp_path / "state" / "agent.lock"))
+    assert held not in (None, True)
+    assert agent.main(["-c", conf]) == 0  # another run in progress: nothing done
+    assert server.calls == [] and collected == []
+    held.close()
+    assert agent.main(["-c", conf]) == 0
+    assert collected == [1]
+
+
+def test_installer_sets_up_the_poll_timer():
+    from lighthouse.services.installer import render_install_script
+
+    script = render_install_script("https://lighthouse.test")
+    assert "/etc/systemd/system/lighthouse-agent-poll.timer" in script
+    assert "OnUnitActiveSec=5min" in script and "systemctl enable --now lighthouse-agent-poll.timer" in script
+    assert "/etc/cron.d/lighthouse-agent-poll" in script and "/etc/periodic/15min/lighthouse-agent-poll" in script
