@@ -48,7 +48,86 @@ function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+// Semantic zoom: below FULL_SIZE_ZOOM nodes, icons, labels and lines grow in model coordinates
+// so that on screen they shrink much slower than the map (instead of turning into dots).
+const FULL_SIZE_ZOOM = 0.75;
+const SHRINK = 0.3; // 0 = constant size on screen, 1 = shrinks with the map
+const MAX_SCALE = 6;
+let sizeScale = 1;
+let scaleCap = MAX_SCALE; // set per layout: nodes never grow into each other
+
+export function scaleForZoom(zoom) {
+  if (zoom >= FULL_SIZE_ZOOM) return 1;
+  const s = Math.min(scaleCap, (FULL_SIZE_ZOOM / zoom) ** (1 - SHRINK));
+  // geometric 2 % steps: below a pixel per step at map sizes (looks continuous), but most zoom
+  // frames reuse Cytoscape's cached node textures instead of redrawing every node
+  const step = Math.log(1.02);
+  return Math.max(1, Math.min(MAX_SCALE, Math.exp(Math.round(Math.log(s) / step) * step)));
+}
+
+/**
+ * How far nodes may grow before they (incl. labels) run into their nearest neighbour: per node
+ * the scale at which its box, grown around its centre, touches the closest one. A single tight
+ * pair should not keep the whole map small, so the value most nodes allow wins (15th percentile).
+ * Dense layouts (tree rows) keep small nodes, airy ones get large nodes.
+ */
+function computeScaleCap(nodes) {
+  const boxes = nodes.map((n) => {
+    const bb = n.boundingBox({ includeLabels: true });
+    return { x: (bb.x1 + bb.x2) / 2, y: (bb.y1 + bb.y2) / 2, w: bb.w / 2, h: bb.h / 2, near: MAX_SCALE };
+  }).sort((a, b) => a.x - b.x);
+  if (boxes.length < 2) return MAX_SCALE;
+  const maxW = Math.max(...boxes.map((b) => b.w));
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i];
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j];
+      if (b.x - a.x > (a.w + maxW) * MAX_SCALE) break; // sorted by x: the rest is further away
+      const fit = Math.max(Math.abs(b.x - a.x) / (a.w + b.w), Math.abs(b.y - a.y) / (a.h + b.h));
+      a.near = Math.min(a.near, fit);
+      b.near = Math.min(b.near, fit);
+    }
+  }
+  const sorted = boxes.map((b) => b.near).sort((x, y) => x - y);
+  return Math.max(1, sorted[Math.floor(sorted.length * 0.15)] * 0.92); // a little air
+}
+
+// zoomed far out: only hosts and networks keep their labels
+const minorHidden = () => sizeScale >= 2;
+
+// Containers and the host-local networks (Docker bridges …) of a host are folded into the host
+// and only unfold when the host is selected (or the map search finds something inside).
+const expandedHosts = new Set();
+
+function hostLabel(n) {
+  const hidden = n.data("clusterContainers");
+  return hidden && !expandedHosts.has(n.id()) ? `${n.data("label")}\n+${hidden} Container` : n.data("label");
+}
+
+const SIZE_PROPS = new Set([
+  "width", "height", "border-width", "background-width", "background-height", "font-size", "text-margin-x",
+  "text-margin-y", "underlay-padding", "text-max-width", "corner-radius", "background-position-x",
+  "text-background-padding", "outline-width", "outline-offset",
+]);
+
+function scaled(value) {
+  if (typeof value === "number") return () => value * sizeScale;
+  if (value === "data(w)") return (ele) => ele.data("w") * sizeScale;
+  return value;
+}
+
+function scaleStyles(styles) {
+  return styles.map(({ selector, style }) => ({
+    selector,
+    style: Object.fromEntries(Object.entries(style).map(([k, val]) => [k, SIZE_PROPS.has(k) ? scaled(val) : val])),
+  }));
+}
+
 function graphStyle() {
+  return scaleStyles(baseStyle());
+}
+
+function baseStyle() {
   const v = {
     fg: cssVar("--fg"), muted: cssVar("--muted"), accent: cssVar("--accent"), surface: cssVar("--surface"),
     border: cssVar("--border"), edge: cssVar("--map-edge"), subnet: cssVar("--map-subnet"),
@@ -59,7 +138,7 @@ function graphStyle() {
   const chip = {
     "text-background-color": v.surface,
     "text-background-opacity": 0.92,
-    "text-background-padding": 3,
+    "text-background-padding": 4,
     "text-background-shape": "round-rectangle",
     "text-border-width": 1,
     "text-border-color": v.border,
@@ -69,12 +148,16 @@ function graphStyle() {
     {
       selector: "node",
       style: {
-        label: "data(label)",
+        label: (n) => {
+          const type = n.data("type");
+          if (minorHidden() && (type === "container" || type === "device")) return "";
+          return type === "host" ? hostLabel(n) : n.data("label");
+        },
         "font-family": v.sans,
-        "font-size": 11,
+        "font-size": 13.5,
         color: v.fg,
         "text-valign": "bottom",
-        "text-margin-y": 7,
+        "text-margin-y": 9,
         "min-zoomed-font-size": 6,
         ...chip,
         "background-color": v.surface,
@@ -90,17 +173,20 @@ function graphStyle() {
       selector: "node[type='host']",
       style: {
         shape: "ellipse",
-        width: 46,
-        height: 46,
-        "border-width": 2.5,
+        width: 74,
+        height: 74,
+        "border-width": 3.5,
         "background-image": (n) => iconUri("server", n.data("color")),
-        "background-width": 22,
-        "background-height": 22,
-        "font-size": 12,
+        "background-width": 36,
+        "background-height": 36,
+        "font-size": 15,
+        "text-wrap": "wrap",
+        "text-max-width": 220,
+        "line-height": 1.35,
         "font-weight": 600,
         "underlay-color": "data(color)",
         "underlay-opacity": 0.16,
-        "underlay-padding": 6,
+        "underlay-padding": 9,
         "underlay-shape": "ellipse",
       },
     },
@@ -108,15 +194,15 @@ function graphStyle() {
       selector: "node[type='container']",
       style: {
         shape: "round-rectangle",
-        "corner-radius": 8,
-        width: 30,
-        height: 30,
-        "border-width": 1.5,
+        "corner-radius": 12,
+        width: 50,
+        height: 50,
+        "border-width": 2.5,
         "background-image": (n) => iconUri("container", n.data("color")),
-        "background-width": 16,
-        "background-height": 16,
-        "font-size": 10,
-        "text-margin-y": 5,
+        "background-width": 26,
+        "background-height": 26,
+        "font-size": 12.5,
+        "text-margin-y": 7,
       },
     },
     {
@@ -128,61 +214,61 @@ function graphStyle() {
       selector: "node[type='device']",
       style: {
         shape: "ellipse",
-        width: 32,
-        height: 32,
-        "border-width": 1.5,
+        width: 52,
+        height: 52,
+        "border-width": 2.5,
         "border-style": "dashed",
         "border-color": v.unknown,
         "background-image": () => iconUri("question", v.unknown),
-        "background-width": 20,
-        "background-height": 20,
+        "background-width": 30,
+        "background-height": 30,
         "font-family": v.mono,
-        "font-size": 10,
-        "text-margin-y": 5,
+        "font-size": 12,
+        "text-margin-y": 7,
         "text-wrap": "wrap",
-        "text-max-width": 150,
+        "text-max-width": 180,
       },
     },
     {
       selector: "node[type='device'][?named]",
       style: {
         "border-style": "solid", "border-color": v.muted, "font-family": v.sans,
-        "background-image": () => iconUri("device", v.muted), "background-width": 16, "background-height": 16,
+        "background-image": () => iconUri("device", v.muted), "background-width": 26, "background-height": 26,
       },
     },
     {
       selector: "node[type='subnet']",
       style: {
         shape: "round-rectangle",
-        "corner-radius": 15,
+        "corner-radius": 21,
         width: "data(w)",
-        height: 30,
+        height: 42,
         label: "data(label)",
         "text-valign": "center",
         "text-margin-y": 0,
-        "text-margin-x": 9,
+        "text-margin-x": 12,
         "text-background-opacity": 0,
         "text-border-width": 0,
         "font-family": v.mono,
-        "font-size": 11,
+        "font-size": 14,
         "font-weight": 500,
         "background-color": v.subnet,
         "background-image": () => iconUri("network", v.muted),
-        "background-width": 14,
-        "background-height": 14,
-        "background-position-x": 12,
+        "background-width": 20,
+        "background-height": 20,
+        "background-position-x": 15,
         "border-width": 1,
         "border-color": v.subnetBorder,
       },
     },
     {
       selector: "node[type='subnet'][?local]",
-      style: { "border-style": "dashed", height: 24, "corner-radius": 12, "font-size": 9.5, color: v.muted, "background-opacity": 0.6 },
+      style: { "border-style": "dashed", height: 34, "corner-radius": 17, "font-size": 12, color: v.muted, "background-opacity": 0.6 },
     },
     {
       selector: "edge",
       style: {
-        width: 1.6,
+        width: 2.2,
         "line-color": v.edge,
         "curve-style": "bezier",
         "line-cap": "round",
@@ -192,31 +278,32 @@ function graphStyle() {
       },
     },
     { selector: "edge[type='container']", style: { "line-style": "dashed", "line-dash-pattern": [3, 4] } },
-    { selector: "edge[type='device']", style: { "line-style": "dotted", width: 1.3 } },
+    { selector: "edge[type='device']", style: { "line-style": "dotted", width: 1.6 } },
     {
       selector: "edge.show-label",
       style: {
         label: "data(label)",
         "font-family": v.mono,
-        "font-size": 9.5,
+        "font-size": 11,
         color: v.fg,
         ...chip,
-        "text-background-padding": 2,
+        "text-background-padding": 3,
         "text-rotation": "autorotate",
         "min-zoomed-font-size": 6,
       },
     },
+    { selector: ".collapsed", style: { display: "none" } },
     { selector: ".dim", style: { opacity: 0.35 } },
     { selector: ".faded", style: { opacity: 0.1 } },
     {
       selector: "node.match",
-      style: { "underlay-color": v.accent, "underlay-opacity": 0.3, "underlay-padding": 9, "border-color": v.accent },
+      style: { "underlay-color": v.accent, "underlay-opacity": 0.3, "underlay-padding": 11, "border-color": v.accent },
     },
     {
       selector: "node:selected",
       style: {
-        "border-color": v.accent, "border-width": 3,
-        "underlay-color": v.accent, "underlay-opacity": 0.25, "underlay-padding": 10,
+        "border-color": v.accent, "border-width": 3.5,
+        "underlay-color": v.accent, "underlay-opacity": 0.25, "underlay-padding": 12,
       },
     },
     // underlay ignores corner-radius: subnets get an outline instead
@@ -229,7 +316,7 @@ function graphStyle() {
     },
     {
       selector: "edge.hl",
-      style: { "line-color": v.accent, width: 2.4, "line-style": "dashed", "line-dash-pattern": [7, 5] },
+      style: { "line-color": v.accent, width: 3, "line-style": "dashed", "line-dash-pattern": [8, 6] },
     },
   ];
 }
@@ -244,18 +331,22 @@ function layoutOptions(name, cy, animate) {
       ...anim,
       concentric: (n) => (n.data("type") === "subnet" ? (n.data("local") ? 2 : 3) : n.data("type") === "host" ? 2 : 1),
       levelWidth: () => 1,
-      minNodeSpacing: 30,
+      minNodeSpacing: 46,
+      avoidOverlap: true,
+      nodeDimensionsIncludeLabels: true,
       padding: 60,
     };
   }
   if (name === "breadthfirst") {
-    const roots = cy.nodes("[type='subnet'][!local]");
+    const roots = cy.nodes("[type='subnet'][!local]:visible");
     return {
       name,
       ...anim,
       directed: false,
-      roots: roots.length ? roots : cy.nodes("[type='host']"),
-      spacingFactor: 1.15,
+      roots: roots.length ? roots : cy.nodes("[type='host']:visible"),
+      spacingFactor: 1.1,
+      avoidOverlap: true,
+      nodeDimensionsIncludeLabels: true,
       padding: 60,
     };
   }
@@ -264,12 +355,12 @@ function layoutOptions(name, cy, animate) {
     ...(anim.animate ? { ...anim, animate: "end" } : anim),
     randomize: true,
     nodeDimensionsIncludeLabels: true,
-    nodeRepulsion: (n) => ({ subnet: 18000, host: 11000 })[n.data("type")] || 3500,
-    idealEdgeLength: (e) => ({ container: 40, device: 70 })[e.data("type")] || (e.target().data("local") ? 55 : 115),
+    nodeRepulsion: (n) => ({ subnet: 38000, host: 26000 })[n.data("type")] || 7500,
+    idealEdgeLength: (e) => ({ container: 60, device: 100 })[e.data("type")] || (e.target().data("local") ? 80 : 170),
     edgeElasticity: (e) => (e.target().data("local") ? 200 : 100),
     gravity: 0.3,
     numIter: 2500,
-    componentSpacing: 100,
+    componentSpacing: 130,
     padding: 60,
   };
 }
@@ -311,8 +402,10 @@ export default {
       </div>
 
       <div class="glass map-zoom" :class="{shifted: !!selected}">
-        <button class="ghost" @click="zoom(1.3)" title="Vergrößern" aria-label="Vergrößern"><Icon name="plus" /></button>
-        <button class="ghost" @click="zoom(1 / 1.3)" title="Verkleinern" aria-label="Verkleinern"><Icon name="minus" /></button>
+        <button class="ghost" @click="clickZoom(1.3)" @pointerdown="holdZoom(1)" @pointerup="endHoldZoom" @pointerleave="endHoldZoom"
+                @pointercancel="endHoldZoom" title="Vergrößern (gedrückt halten: stufenlos)" aria-label="Vergrößern"><Icon name="plus" /></button>
+        <button class="ghost" @click="clickZoom(1 / 1.3)" @pointerdown="holdZoom(-1)" @pointerup="endHoldZoom" @pointerleave="endHoldZoom"
+                @pointercancel="endHoldZoom" title="Verkleinern (gedrückt halten: stufenlos)" aria-label="Verkleinern"><Icon name="minus" /></button>
         <button class="ghost" @click="fit(true)" title="Einpassen" aria-label="Einpassen"><Icon name="fit" /></button>
         <button class="ghost" @click="relayout(true)" title="Neu anordnen" aria-label="Neu anordnen"><Icon name="shuffle" /></button>
       </div>
@@ -457,6 +550,7 @@ export default {
       settings: loadSettings(),
       layouts: LAYOUTS,
       filter: "",
+      selectedCluster: null, // host whose containers are unfolded because it (or a child) is selected
       matchCount: 0,
       loading: true,
       error: null,
@@ -508,10 +602,13 @@ export default {
     this.cy = cytoscape({
       container: this.$refs.canvas,
       style: graphStyle(),
-      minZoom: 0.08,
+      minZoom: 0.02, // narrowed by fit() to a bit beyond the whole map
       maxZoom: 3,
       boxSelectionEnabled: false,
     });
+    this.setupSmoothZoom();
+    sizeScale = 1;
+    this.cy.on("zoom", () => this.onZoomScale());
     this.$refs.canvas._cy = this.cy; // for debugging in the browser console and UI tests
     this.cy.on("tap", "node", (e) => this.select(e.target));
     this.cy.on("tap", (e) => { if (e.target === this.cy) this.clearSelection(); });
@@ -543,6 +640,10 @@ export default {
     this.colorScheme.removeEventListener("change", this.onScheme);
     window.removeEventListener("keydown", this.onKey);
     cancelAnimationFrame(this.flowRaf);
+    cancelAnimationFrame(this.zoomRaf);
+    cancelAnimationFrame(this.scaleRaf);
+    this.endHoldZoom();
+    this.$refs.canvas.parentElement.removeEventListener("wheel", this.onWheel, { capture: true });
     this.cy.destroy();
   },
   methods: {
@@ -554,6 +655,10 @@ export default {
     selectById(id) {
       const node = this.cy.getElementById(id);
       if (node.length) {
+        if (node.data("cluster")) {
+          this.selectedCluster = node.data("cluster");
+          this.syncClusters();
+        }
         this.cy.elements().unselect();
         node.select();
         this.select(node);
@@ -636,7 +741,7 @@ export default {
             ...device,
             color: n.type === "subnet" ? cssVar("--muted") : n.type === "device" ? cssVar("--map-unknown") : osColor(n.os_id),
             // room for the network icon on the left
-            w: n.type === "subnet" ? Math.max(96, n.label.length * 7 + 46) : 30,
+            w: n.type === "subnet" ? Math.max(130, n.label.length * 8.8 + 64) : 30,
             search,
           },
         };
@@ -647,9 +752,11 @@ export default {
         .sort((a, b) => b[1] - a[1])
         .map(([id, count]) => ({ id, count, color: osColor(id === "unbekannt" ? null : id) }));
       this.isEmpty = nodes.length === 0;
+      expandedHosts.clear();
       this.cy.batch(() => {
         this.cy.elements().remove();
         this.cy.add([...nodes, ...edges]);
+        this.markClusters();
       });
       // after Vue rendered the legend: fit() keeps clear of it
       this.$nextTick(() => {
@@ -660,19 +767,26 @@ export default {
     relayout(animate = false) {
       this.saveSettings();
       if (!this.cy.elements().length) return;
-      const layout = this.cy.layout(layoutOptions(this.settings.layout, this.cy, animate));
+      this.setSizeScale(1); // lay out with the normal node sizes
+      this.syncClusters(new Set()); // folded while laying out; they unfold around the new positions
+      const layout = this.cy.elements(":visible").layout(layoutOptions(this.settings.layout, this.cy, animate));
+      const done = (animateFit) => {
+        scaleCap = computeScaleCap(this.cy.nodes(":visible"));
+        this.fit(animateFit);
+        this.syncClusters();
+      };
       if (animate && !reducedMotion()) {
-        layout.one("layoutstop", () => this.fit(true));
+        layout.one("layoutstop", () => done(true));
         layout.run();
       } else {
         layout.run();
-        this.fit(false);
+        done(false);
       }
     },
     // Like cy.fit(), but keeps clear of the floating toolbar, legend and panel and does not
     // blow up small graphs.
     fit(animate = false) {
-      const eles = this.cy.elements();
+      const eles = this.cy.elements(":visible");
       if (!eles.length) return;
       const box = this.$refs.canvas.getBoundingClientRect();
       const mobile = box.width < 700;
@@ -684,26 +798,233 @@ export default {
       };
       const w = Math.max(100, box.width - inset.left - inset.right);
       const h = Math.max(100, box.height - inset.top - inset.bottom);
-      const bb = eles.boundingBox({ includeLabels: true });
-      const zoom = Math.min(1.4, this.cy.maxZoom(), Math.max(this.cy.minZoom(), Math.min(w / (bb.w || 1), h / (bb.h || 1))));
+      const fitZoom = (b) => Math.min(1.4, this.cy.maxZoom(), Math.max(0.02, Math.min(w / (b.w || 1), h / (b.h || 1))));
+      // node sizes depend on the zoom: measure again with the sizes of the target zoom
+      let bb = eles.boundingBox({ includeLabels: true });
+      let zoom = fitZoom(bb);
+      for (let i = 0; i < 2 && scaleForZoom(zoom) !== sizeScale; i++) {
+        this.setSizeScale(scaleForZoom(zoom));
+        bb = eles.boundingBox({ includeLabels: true });
+        zoom = fitZoom(bb);
+      }
       const pan = {
         x: inset.left + (w - bb.w * zoom) / 2 - bb.x1 * zoom,
         y: inset.top + (h - bb.h * zoom) / 2 - bb.y1 * zoom,
       };
+      this.cy.minZoom(Math.max(0.02, Math.min(0.5, zoom * 0.6)));
       if (animate && !reducedMotion()) {
-        this.cy.animate({ zoom, pan }, { duration: 350, easing: "ease-out-cubic" });
+        this.stopWheelZoom();
+        this.cy.animate({ zoom, pan }, { duration: 450, easing: "ease-in-out-cubic" });
       } else {
         this.cy.viewport({ zoom, pan });
       }
     },
     zoom(factor) {
+      this.stopWheelZoom();
       const level = Math.min(this.cy.maxZoom(), Math.max(this.cy.minZoom(), this.cy.zoom() * factor));
       const box = this.$refs.canvas.getBoundingClientRect();
+      this.cy.stop();
       this.cy.animate({ zoom: { level, renderedPosition: { x: box.width / 2, y: box.height / 2 } } },
-        { duration: reducedMotion() ? 0 : 200, easing: "ease-out-cubic" });
+        { duration: reducedMotion() ? 0 : 320, easing: "ease-out-cubic" });
+    },
+    // press and hold +/-: zoom continuously around the centre while the button is held
+    holdZoom(dir) {
+      this.endHoldZoom();
+      this.heldZoom = false;
+      this.holdTimer = setTimeout(() => {
+        this.heldZoom = true;
+        this.cy.stop();
+        this.stopWheelZoom();
+        const step = () => {
+          const box = this.$refs.canvas.getBoundingClientRect();
+          const level = Math.min(this.cy.maxZoom(), Math.max(this.cy.minZoom(), this.cy.zoom() * Math.exp(dir * 0.025)));
+          this.cy.zoom({ level, renderedPosition: { x: box.width / 2, y: box.height / 2 } });
+          this.holdRaf = requestAnimationFrame(step);
+        };
+        step();
+      }, 220);
+    },
+    endHoldZoom() {
+      clearTimeout(this.holdTimer);
+      cancelAnimationFrame(this.holdRaf);
+      this.holdRaf = null;
+    },
+    clickZoom(factor) {
+      if (this.heldZoom) { // the click that ends a hold
+        this.heldZoom = false;
+        return;
+      }
+      this.zoom(factor);
+    },
+    // ------------------------------------------------ folded containers
+    markClusters() {
+      const owner = new Map(); // node id -> host id
+      this.cy.nodes("[type='container'][parent_host]").forEach((n) => owner.set(n.id(), n.data("parent_host")));
+      this.cy.nodes("[type='subnet'][?local][owner]").forEach((n) => owner.set(n.id(), n.data("owner")));
+      // devices found only in a folded network (scanned Docker network) fold with it
+      this.cy.nodes("[type='device']").forEach((n) => {
+        const hosts = new Set(n.neighborhood("node").map((x) => owner.get(x.id()) || "-"));
+        if (hosts.size === 1 && !hosts.has("-")) owner.set(n.id(), [...hosts][0]);
+      });
+      const containers = new Map();
+      const sizes = new Map();
+      for (const [id, host] of owner) {
+        if (!this.cy.getElementById(host).length) continue; // host not on the map: keep visible
+        const n = this.cy.getElementById(id);
+        n.data("cluster", host);
+        n.addClass("collapsed");
+        sizes.set(host, (sizes.get(host) || 0) + 1);
+        if (n.data("type") === "container") containers.set(host, (containers.get(host) || 0) + 1);
+      }
+      this.cy.nodes("[type='host']").forEach((h) => h.data({
+        clusterContainers: containers.get(h.id()) || 0, clusterSize: sizes.get(h.id()) || 0,
+      }));
+    },
+    clusterNodes(hostId) {
+      return this.cy.nodes().filter((n) => n.data("cluster") === hostId);
+    },
+    // which hosts are unfolded: the selected one and those with search matches inside
+    wantedClusters() {
+      const wanted = new Set();
+      if (this.selectedCluster) wanted.add(this.selectedCluster);
+      const f = this.filter.trim().toLowerCase();
+      if (f) {
+        this.cy.nodes("[cluster]").forEach((n) => { if (n.data("search").includes(f)) wanted.add(n.data("cluster")); });
+      }
+      return wanted;
+    },
+    syncClusters(wanted = this.wantedClusters()) {
+      if (!this.cy) return;
+      let changed = false;
+      for (const host of [...expandedHosts]) {
+        if (!wanted.has(host)) {
+          this.clusterNodes(host).stop().addClass("collapsed");
+          expandedHosts.delete(host);
+          changed = true;
+        }
+      }
+      for (const host of wanted) {
+        if (!expandedHosts.has(host)) {
+          this.unfold(host);
+          changed = true;
+        }
+      }
+      if (changed) this.cy.style().update(); // "+n Container" labels
+    },
+    // place the folded nodes in a fan around the host, pointing away from the rest of the map
+    unfold(hostId) {
+      const host = this.cy.getElementById(hostId);
+      const members = this.clusterNodes(hostId);
+      if (!host.length || !members.length) return;
+      expandedHosts.add(hostId);
+      const c = host.position();
+      const rest = this.cy.nodes(":visible").not(host).boundingBox();
+      const mid = { x: (rest.x1 + rest.x2) / 2, y: (rest.y1 + rest.y2) / 2 };
+      let base = Math.atan2(c.y - mid.y, c.x - mid.x);
+      if (!Number.isFinite(base) || (Math.abs(c.x - mid.x) < 1 && Math.abs(c.y - mid.y) < 1)) base = Math.PI / 2;
+
+      const subnets = members.filter("[type='subnet']");
+      const groups = subnets.map((sn) => ({ subnet: sn, leaves: [] }));
+      const direct = [];
+      members.filter("[type!='subnet']").forEach((leaf) => {
+        const g = groups.find((x) => leaf.neighborhood().contains(x.subnet));
+        (g ? g.leaves : direct).push(leaf);
+      });
+      const slots = []; // one angle slot per leaf, at least one per network
+      groups.forEach((g) => {
+        const first = slots.length;
+        if (!g.leaves.length) slots.push(null);
+        g.leaves.forEach((l) => slots.push(l));
+        g.range = [first, slots.length - 1];
+      });
+      direct.forEach((l) => slots.push(l));
+      const n = slots.length;
+      const s = sizeScale;
+      const arc = Math.min(2 * Math.PI, Math.max(0.9, n * 0.62));
+      const full = arc >= 2 * Math.PI - 0.01;
+      const step = n > 1 ? arc / (full ? n : n - 1) : 0;
+      const angle = (i) => base - (full || n === 1 ? 0 : arc / 2) + i * step;
+      const outer = Math.max(230, (95 * n) / Math.max(arc, 0.9)) * s;
+      const inner = (groups.length ? 125 : 0) * s;
+      const target = new Map();
+      slots.forEach((leaf, i) => {
+        if (leaf) target.set(leaf.id(), { x: c.x + outer * Math.cos(angle(i)), y: c.y + outer * Math.sin(angle(i)) });
+      });
+      groups.forEach((g) => {
+        const a = (angle(g.range[0]) + angle(g.range[1])) / 2;
+        target.set(g.subnet.id(), { x: c.x + inner * Math.cos(a), y: c.y + inner * Math.sin(a) });
+      });
+      const animate = !reducedMotion();
+      members.forEach((m) => {
+        const to = target.get(m.id()) || c;
+        m.stop();
+        if (animate) {
+          m.position({ x: c.x, y: c.y });
+          m.removeClass("collapsed");
+          m.animate({ position: to }, { duration: 380, easing: "ease-out-cubic" });
+        } else {
+          m.position(to);
+          m.removeClass("collapsed");
+        }
+      });
+    },
+    setSizeScale(value) {
+      if (value === sizeScale) return;
+      sizeScale = value;
+      this.cy.style().update();
+    },
+    onZoomScale() {
+      const next = scaleForZoom(this.cy.zoom());
+      if (next === sizeScale || this.scaleRaf) return;
+      // at most one style update per frame
+      this.scaleRaf = requestAnimationFrame(() => {
+        this.scaleRaf = null;
+        this.setSizeScale(scaleForZoom(this.cy.zoom()));
+      });
+    },
+    // Cytoscape zooms in fixed jumps per wheel notch. Instead: wheel and trackpad pinch set a target
+    // zoom, and every animation frame moves part of the way there (anchored at the mouse pointer).
+    setupSmoothZoom() {
+      const canvas = this.$refs.canvas;
+      this.zoomTarget = null;
+      this.onWheel = (e) => {
+        if (!canvas.contains(e.target)) return;
+        e.preventDefault();
+        e.stopPropagation(); // capture phase on the parent: Cytoscape's own wheel zoom never sees it
+        const box = canvas.getBoundingClientRect();
+        this.zoomAnchor = { x: e.clientX - box.left, y: e.clientY - box.top };
+        const lines = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? box.height : 1;
+        const delta = Math.max(-300, Math.min(300, e.deltaY * lines));
+        // trackpad pinch arrives as wheel events with ctrlKey and small deltas
+        const speed = e.ctrlKey ? 0.012 : 0.0016;
+        const from = this.zoomTarget ?? this.cy.zoom();
+        this.zoomTarget = Math.min(this.cy.maxZoom(), Math.max(this.cy.minZoom(), from * Math.exp(-delta * speed)));
+        if (reducedMotion()) {
+          this.cy.zoom({ level: this.zoomTarget, renderedPosition: this.zoomAnchor });
+          this.zoomTarget = null;
+        } else if (!this.zoomRaf) {
+          this.cy.stop();
+          this.zoomRaf = requestAnimationFrame(() => this.wheelZoomStep());
+        }
+      };
+      canvas.parentElement.addEventListener("wheel", this.onWheel, { capture: true, passive: false });
+    },
+    wheelZoomStep() {
+      const current = this.cy.zoom();
+      const next = current + (this.zoomTarget - current) * 0.2;
+      const done = Math.abs(this.zoomTarget - next) < this.zoomTarget * 0.003;
+      this.cy.zoom({ level: done ? this.zoomTarget : next, renderedPosition: this.zoomAnchor });
+      if (done) this.stopWheelZoom();
+      else this.zoomRaf = requestAnimationFrame(() => this.wheelZoomStep());
+    },
+    stopWheelZoom() {
+      cancelAnimationFrame(this.zoomRaf);
+      this.zoomRaf = null;
+      this.zoomTarget = null;
     },
     applyFilter() {
       const f = this.filter.trim().toLowerCase();
+      this.syncClusters(); // search hits inside folded hosts unfold them
       this.cy.batch(() => {
         this.cy.elements().removeClass("match dim");
         if (!this.selected) this.cy.elements().removeClass("faded");
@@ -729,9 +1050,16 @@ export default {
       this.flowRaf = requestAnimationFrame(step);
     },
     async select(node) {
+      this.selectedCluster = node.data("type") === "host" ? (node.data("clusterContainers") || node.data("clusterSize") ? node.id() : null)
+        : node.data("cluster") || null;
+      this.syncClusters();
       this.cy.batch(() => {
         this.cy.elements().removeClass("faded hl show-label keep-label dim");
-        const hood = node.closedNeighborhood();
+        let hood = node.closedNeighborhood();
+        if (node.data("type") === "host" && this.selectedCluster) {
+          const members = this.clusterNodes(node.id());
+          hood = hood.union(members).union(members.connectedEdges()).union(members.connectedEdges().connectedNodes());
+        }
         this.cy.elements().not(hood).addClass("faded");
         hood.edges().addClass("hl show-label keep-label");
       });
@@ -753,6 +1081,7 @@ export default {
       }
     },
     clearSelection() {
+      this.selectedCluster = null;
       this.selected = null;
       this.detail = null;
       this.neighbors = [];
