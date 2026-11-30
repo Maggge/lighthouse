@@ -141,3 +141,19 @@ export const SeverityBadge = {
 export const KevBadge = {
   template: `<span class="badge kev" title="Laut CISA-Katalog (Known Exploited Vulnerabilities) wird diese Lücke aktiv ausgenutzt">aktiv ausgenutzt</span>`,
 };
+
+/**
+ * How a CVE finding looks in the package manager: Debian/Ubuntu/Alpine data is per source
+ * package ("brotli"), installed are binary packages ("libbrotli1 1.0.9-2+b6").
+ */
+export function findingPackage(r) {
+  const bins = r.binaries || [];
+  const names = bins.map((b) => b.name);
+  const versions = [...new Set(bins.map((b) => b.version))];
+  return {
+    names: names.length ? (names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ")) : r.package,
+    allNames: names.join(", "),
+    source: names.length && names.some((n) => n !== r.package) ? r.package : null,
+    installed: versions.length === 1 ? versions[0] : r.installed_version,
+  };
+}

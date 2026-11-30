@@ -2,7 +2,7 @@
 
 import { api } from "../api.js";
 import { href, route } from "../router.js";
-import { ago, fmtDate, KevBadge, plural, SeverityBadge } from "../util.js";
+import { ago, findingPackage, fmtDate, KevBadge, plural, SeverityBadge } from "../util.js";
 
 export default {
   components: { SeverityBadge, KevBadge },
@@ -59,8 +59,9 @@ export default {
                   <td><a :href="hostHref(h.host_id)">{{ h.name }}</a>
                     <div class="muted small" v-if="h.parent_name">Container auf {{ h.parent_name }}</div></td>
                   <td class="small">{{ h.os || '–' }}</td>
-                  <td class="mono">{{ h.package }}</td>
-                  <td class="mono small version-arrow">{{ h.installed_version }}
+                  <td><span class="mono" :title="findingPackage(h).allNames">{{ findingPackage(h).names }}</span>
+                    <div v-if="findingPackage(h).source" class="muted small">Quellpaket {{ findingPackage(h).source }}</div></td>
+                  <td class="mono small version-arrow">{{ findingPackage(h).installed }}
                     <template v-if="h.fixed_version"> → <span class="to">{{ h.fixed_version }}</span></template>
                     <span v-else class="muted"> · noch kein Fix</span></td>
                   <td><SeverityBadge :severity="h.severity" /></td>
@@ -108,7 +109,7 @@ export default {
   },
   unmounted() { document.title = "Lighthouse"; },
   methods: {
-    ago, fmtDate, plural,
+    ago, fmtDate, plural, findingPackage,
     fmtDay(v) { return v ? new Date(v).toLocaleDateString("de-AT") : "–"; },
     hostHref(id) { return href(`/hosts/${id}`, { tab: "vulns" }); },
   },

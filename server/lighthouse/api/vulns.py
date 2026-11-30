@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 
 from ..models import (
     Cve,
+    Package,
     FeedState,
     Host,
     HostKind,
@@ -24,7 +25,7 @@ from ..models import (
     VulnRecordCve,
 )
 from ..security import SessionDep, require_admin, require_user
-from ..services.cve.ecosystems import target_for
+from ..services.cve.ecosystems import package_key, target_for
 from ..worker import queue
 from .filters import contains_ci
 
@@ -64,6 +65,41 @@ def _finding_filters(stmt, severity: str | None, fixable: bool | None, kev: bool
     if kind:
         stmt = stmt.where(Host.kind == kind)
     return stmt
+
+
+class BinaryPackage(BaseModel):
+    """Installed package as the package manager shows it (apt list, rpm -q, apk info)."""
+
+    name: str
+    version: str
+
+
+def binaries_for(session: Session, findings: list[tuple[int, str, str]]) -> dict[tuple[int, str], list[BinaryPackage]]:
+    """(host_id, matched package, manager) -> installed binary packages behind it.
+
+    Debian/Ubuntu/Alpine data is per source package (e.g. "brotli"); installed are binary
+    packages built from it ("libbrotli1"). For RPM the matched package is the binary itself."""
+    wanted = {(h, p) for h, p, _m in findings}
+    if not wanted:
+        return {}
+    host_ids = sorted({h for h, _p in wanted})
+    names = sorted({p for _h, p in wanted})
+    result: dict[tuple[int, str], list[BinaryPackage]] = {}
+    for i in range(0, len(names), 500):
+        chunk = names[i:i + 500]
+        rows = session.exec(
+            select(Package.host_id, Package.manager, Package.name, Package.version, Package.source_name,
+                   Package.source_version)
+            .where(Package.host_id.in_(host_ids), or_(Package.source_name.in_(chunk), Package.name.in_(chunk)))
+            .order_by(Package.name)
+        ).all()
+        for host_id, manager, name, version, source_name, source_version in rows:
+            key = (host_id, package_key(manager, name, version, source_name, source_version)[0])
+            if key in wanted:
+                lst = result.setdefault(key, [])
+                if not any(b.name == name and b.version == version for b in lst):
+                    lst.append(BinaryPackage(name=name, version=version))
+    return result
 
 
 # --------------------------------------------------------------------------- overview
@@ -242,7 +278,8 @@ def vulns_per_host(session: SessionDep):
 
 class HostFinding(BaseModel):
     cve_id: str
-    package: str
+    package: str  # name used for matching: source package for dpkg/apk
+    binaries: list[BinaryPackage] = []
     manager: str
     installed_version: str
     fixed_version: str | None
@@ -280,8 +317,10 @@ def host_vulns(
         stmt.order_by(case((Cve.kev, 0), else_=1), SEVERITY_RANK, VulnFinding.fixed_version.is_(None),
                       VulnFinding.cve_id.desc()).offset(offset).limit(limit)
     ).all()
+    binaries = binaries_for(session, [(f.host_id, f.package, f.manager) for f, _c in rows])
     return [HostFinding(
-        cve_id=f.cve_id, package=f.package, manager=f.manager, installed_version=f.installed_version,
+        cve_id=f.cve_id, package=f.package, binaries=binaries.get((f.host_id, f.package), []),
+        manager=f.manager, installed_version=f.installed_version,
         fixed_version=f.fixed_version, severity=f.severity, kev=bool(c and c.kev),
         cvss_score=c.cvss_score if c else None, summary=c.summary if c else None, first_seen=f.first_seen,
     ) for f, c in rows]
@@ -306,6 +345,7 @@ class AffectedHost(BaseModel):
     parent_name: str | None
     os: str | None
     package: str
+    binaries: list[BinaryPackage] = []
     installed_version: str
     fixed_version: str | None
     severity: str
@@ -353,6 +393,7 @@ def get_vuln(cve_id: str, session: SessionDep):
     ).all()
     if cve is None and not records and not rows:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"{cve_id} ist in den geladenen Daten nicht bekannt")
+    binaries = binaries_for(session, [(f.host_id, f.package, f.manager) for f, _h, _p in rows])
     links = {
         "NVD": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
         "OSV": f"https://osv.dev/vulnerability/{cve_id}",
@@ -379,7 +420,8 @@ def get_vuln(cve_id: str, session: SessionDep):
         links=links,
         hosts=[AffectedHost(
             host_id=h.id, kind=h.kind, name=(h.container_name if h.kind == HostKind.CONTAINER else h.hostname) or "?",
-            parent_name=parent_name, os=h.os_pretty_name, package=f.package, installed_version=f.installed_version,
+            parent_name=parent_name, os=h.os_pretty_name, package=f.package,
+            binaries=binaries.get((f.host_id, f.package), []), installed_version=f.installed_version,
             fixed_version=f.fixed_version, severity=f.severity, first_seen=f.first_seen,
         ) for f, h, parent_name in rows],
     )

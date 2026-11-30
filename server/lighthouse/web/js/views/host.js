@@ -4,7 +4,7 @@ import { api, isAdmin, send } from "../api.js";
 import { go, href, route } from "../router.js";
 import NetworkScanCard from "./network-scan-card.js";
 import {
-  ago, fmtDate, fmtNumber, hostTitle, KevBadge, KindBadge, OsBadge, Pager, SEVERITY_ORDER, SeverityBadge, severityLabel,
+  ago, findingPackage, fmtDate, fmtNumber, hostTitle, KevBadge, KindBadge, OsBadge, Pager, SEVERITY_ORDER, SeverityBadge, severityLabel,
   stateClass,
 } from "../util.js";
 
@@ -14,10 +14,13 @@ const TABS = [
     columns: [
       { key: "severity", label: "Schwere", severity: true },
       { key: "cve_id", label: "CVE", cve: true },
-      { key: "package", label: "Paket", cls: "mono" },
+      { key: "package", label: "Paket", pkg: true },
       {
         key: "versions", label: "Installiert → Update", cls: "mono small",
-        value: (r) => (r.fixed_version ? `${r.installed_version} → ${r.fixed_version}` : `${r.installed_version} · noch kein Fix`),
+        value: (r) => {
+          const installed = findingPackage(r).installed;
+          return r.fixed_version ? `${installed} → ${r.fixed_version}` : `${installed} · noch kein Fix`;
+        },
       },
       {
         key: "summary", label: "Beschreibung", cls: "muted small desc",
@@ -169,6 +172,8 @@ const InventoryTab = {
                 <SeverityBadge v-if="c.severity" :severity="r.severity" :score="r.cvss_score" />
                 <template v-else-if="c.cve"><a :href="cveHref(r.cve_id)" class="mono nowrap">{{ r.cve_id }}</a>
                   <KevBadge v-if="r.kev" style="margin-left:6px" /></template>
+                <template v-else-if="c.pkg"><span class="mono" :title="findingPackage(r).allNames">{{ findingPackage(r).names }}</span>
+                  <div v-if="findingPackage(r).source" class="muted small">Quellpaket {{ findingPackage(r).source }}</div></template>
                 <template v-else-if="c.badge"><span class="badge" :class="stateClass(value(c, r))" v-if="value(c, r)">{{ value(c, r) }}</span>
                   <span v-if="c.sub && c.sub(r)" class="muted small"> {{ c.sub(r) }}</span></template>
                 <span v-else-if="c.action" :class="'action-' + r.action">{{ actionLabel(r.action) }}</span>
@@ -201,6 +206,7 @@ const InventoryTab = {
     },
     actionLabel(a) { return ACTION_LABEL[a] || a; },
     cveHref(id) { return href(`/vulns/${id}`); },
+    findingPackage,
     page(offset) { this.offset = offset; this.load(); },
     async load() {
       this.loading = true;
