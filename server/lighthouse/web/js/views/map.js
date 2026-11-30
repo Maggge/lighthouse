@@ -8,7 +8,7 @@ import { ago, fmtDate, OsBadge, osColor, plural, stateClass } from "../util.js";
 
 const SETTINGS_KEY = "lighthouse.map";
 // legend starts collapsed on phones, where it would cover a good part of the map
-const DEFAULTS = { containers: true, ipv6: false, devices: true, layout: "cose", legend: window.innerWidth > 700 };
+const DEFAULTS = { ipv6: false, devices: true, layout: "cose", legend: window.innerWidth > 700 };
 const LAYOUTS = { cose: "Kräfte", concentric: "Ringe", breadthfirst: "Baum" };
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 // well-known TCP ports, for the device panel
@@ -378,9 +378,6 @@ export default {
             <input type="search" v-model="filter" placeholder="In der Karte suchen …" aria-label="Knoten hervorheben">
           </label>
           <span class="hud-sep"></span>
-          <button class="chip-toggle" :aria-pressed="settings.containers" @click="toggle('containers')">
-            <Icon name="container" :size="14" /> Container
-          </button>
           <button class="chip-toggle" :aria-pressed="settings.devices" @click="toggle('devices')"
                   title="Geräte ohne Agent aus dem Netzwerkscan">
             <Icon name="question" :size="14" /> Unbekannte
@@ -712,7 +709,8 @@ export default {
       this.clearSelection();
       try {
         const graph = await api("/map", {
-          containers: this.settings.containers, ipv6: this.settings.ipv6, devices: this.settings.devices,
+          // containers are always loaded: folded into their host until it is selected
+          containers: true, ipv6: this.settings.ipv6, devices: this.settings.devices,
         });
         this.render(graph);
       } catch (e) {

@@ -57,6 +57,10 @@ Microsoft, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung).
   ein Doppelklick öffnet die Host-Seite. Docker-, Podman- und libvirt-Netze (`docker0`, `br-…`,
   `podman…`, `virbr…`) haben auf jedem Host dieselben Adressen und werden deshalb pro Host als lokales
   Netz (gestrichelt) gezeichnet, statt alle Docker-Hosts miteinander zu verbinden.
+  Container und diese lokalen Netze sind im Host eingeklappt („+2 Container“) und fächern auf, sobald
+  man den Host anwählt oder die Kartensuche etwas darin findet. Beim Herauszoomen bleiben die Knoten
+  erkennbar, weil sie langsamer schrumpfen als die Karte.
+- **Hosts:** Container stehen gruppiert unter ihrem Host, pro Host einklappbar.
 - **Suche** (Taste `/`): Hosts, Container, Images, Betriebssysteme, Pakete, Dienste, IP-Adressen und
   Ports. `openssl <3.0.15` springt direkt zur Paketsuche mit Versionsbereich.
 - **Pakete:** Installationen eines Pakets über alle Systeme mit Versionsverteilung.
