@@ -1,0 +1,21 @@
+# Lighthouse background worker (CVE sync and matching, later mail …).
+# Several instances: systemctl enable --now lighthouse-worker@1 lighthouse-worker@2
+# Adjust User, WorkingDirectory (contains .env) and the uv path to your installation.
+[Unit]
+Description=Lighthouse worker %i
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lighthouse
+WorkingDirectory=/opt/lighthouse
+ExecStart=/usr/local/bin/uv run --no-sync lighthouse-worker --concurrency 2
+Restart=always
+RestartSec=5
+# finish running jobs on stop (SIGTERM), a full Ubuntu sync can take a few minutes
+TimeoutStopSec=15min
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

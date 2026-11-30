@@ -32,6 +32,7 @@ class EntityType:
     INTERFACE = "interface"
     ADDRESS = "address"
     PORT = "port"
+    VULNERABILITY = "vulnerability"
 
 
 class ChangeAction:

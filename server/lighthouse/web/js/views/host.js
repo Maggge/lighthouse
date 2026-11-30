@@ -2,9 +2,29 @@
 
 import { api, isAdmin, send } from "../api.js";
 import { go, href, route } from "../router.js";
-import { ago, fmtDate, fmtNumber, hostTitle, KindBadge, OsBadge, Pager, stateClass } from "../util.js";
+import {
+  ago, fmtDate, fmtNumber, hostTitle, KevBadge, KindBadge, OsBadge, Pager, SEVERITY_ORDER, SeverityBadge, severityLabel,
+  stateClass,
+} from "../util.js";
 
 const TABS = [
+  {
+    key: "vulns", label: "Schwachstellen", path: "vulns", filter: "name", pageSize: 200,
+    columns: [
+      { key: "severity", label: "Schwere", severity: true },
+      { key: "cve_id", label: "CVE", cve: true },
+      { key: "package", label: "Paket", cls: "mono" },
+      {
+        key: "versions", label: "Installiert → Update", cls: "mono small",
+        value: (r) => (r.fixed_version ? `${r.installed_version} → ${r.fixed_version}` : `${r.installed_version} · noch kein Fix`),
+      },
+      {
+        key: "summary", label: "Beschreibung", cls: "muted small desc",
+        value: (r) => (r.summary && r.summary.length > 140 ? `${r.summary.slice(0, 140)}…` : r.summary),
+      },
+      { key: "first_seen", label: "Seit", cls: "nowrap muted", value: (r) => ago(r.first_seen) },
+    ],
+  },
   {
     key: "packages", label: "Pakete", path: "packages", filter: "name", pageSize: 200,
     columns: [
@@ -120,7 +140,7 @@ function formatErrors(errors) {
 }
 
 const InventoryTab = {
-  components: { Pager },
+  components: { Pager, SeverityBadge, KevBadge },
   props: { hostId: Number, tab: Object },
   template: `
     <div>
@@ -129,6 +149,11 @@ const InventoryTab = {
         <select v-if="tab.key === 'history'" v-model="entityType">
           <option value="">alle Bereiche</option>
           <option v-for="t in entityTypes" :key="t" :value="t">{{ t }}</option>
+        </select>
+        <select v-if="tab.key === 'vulns'" v-model="fixable">
+          <option value="">alle</option>
+          <option value="true">Update verfügbar</option>
+          <option value="false">noch kein Fix</option>
         </select>
       </div>
       <div v-if="error" class="error" style="margin:12px">{{ error }}</div>
@@ -140,7 +165,10 @@ const InventoryTab = {
           <tbody>
             <tr v-for="(r, i) in rows" :key="r.id || i">
               <td v-for="c in tab.columns" :key="c.key" :class="c.cls">
-                <template v-if="c.badge"><span class="badge" :class="stateClass(value(c, r))" v-if="value(c, r)">{{ value(c, r) }}</span>
+                <SeverityBadge v-if="c.severity" :severity="r.severity" :score="r.cvss_score" />
+                <template v-else-if="c.cve"><a :href="cveHref(r.cve_id)" class="mono nowrap">{{ r.cve_id }}</a>
+                  <KevBadge v-if="r.kev" style="margin-left:6px" /></template>
+                <template v-else-if="c.badge"><span class="badge" :class="stateClass(value(c, r))" v-if="value(c, r)">{{ value(c, r) }}</span>
                   <span v-if="c.sub && c.sub(r)" class="muted small"> {{ c.sub(r) }}</span></template>
                 <span v-else-if="c.action" :class="'action-' + r.action">{{ actionLabel(r.action) }}</span>
                 <template v-else>{{ value(c, r) }}</template>
@@ -153,13 +181,15 @@ const InventoryTab = {
     </div>`,
   data() {
     return {
-      rows: [], total: null, offset: 0, filter: "", entityType: "", loading: false, error: null,
-      entityTypes: ["host", "container", "package", "service", "cronjob", "setting", "interface", "address", "port"],
+      rows: [], total: null, offset: 0, filter: "", entityType: "", fixable: "", loading: false, error: null,
+      entityTypes: ["host", "container", "package", "service", "cronjob", "setting", "interface", "address", "port",
+        "vulnerability"],
     };
   },
   watch: {
     filter() { clearTimeout(this.timer); this.timer = setTimeout(() => this.page(0), 250); },
     entityType() { this.page(0); },
+    fixable() { this.page(0); },
   },
   created() { this.load(); },
   methods: {
@@ -169,6 +199,7 @@ const InventoryTab = {
       return v === null || v === undefined ? "" : v;
     },
     actionLabel(a) { return ACTION_LABEL[a] || a; },
+    cveHref(id) { return href(`/vulns/${id}`); },
     page(offset) { this.offset = offset; this.load(); },
     async load() {
       this.loading = true;
@@ -177,6 +208,7 @@ const InventoryTab = {
       if (this.tab.key !== "scans") params.offset = this.offset;
       if (this.tab.filter && this.filter.trim()) params[this.tab.filter] = this.filter.trim();
       if (this.tab.key === "history" && this.entityType) params.entity_type = this.entityType;
+      if (this.tab.key === "vulns" && this.fixable) params.fixable = this.fixable;
       try {
         const { data, total } = await api(`/hosts/${this.hostId}/${this.tab.path}`, params, { withTotal: true });
         this.rows = data;
@@ -192,7 +224,7 @@ const InventoryTab = {
 };
 
 export default {
-  components: { OsBadge, KindBadge, InventoryTab },
+  components: { OsBadge, KindBadge, InventoryTab, SeverityBadge },
   template: `
     <div class="page">
       <div v-if="error" class="error">{{ error }}</div>
@@ -210,6 +242,12 @@ export default {
               <span v-if="!host.is_active" class="badge danger">entfernt</span>
               <span v-else-if="host.kind === 'container'" class="badge" :class="stateClass(host.container_state)">{{ host.container_state }}</span>
               <span v-if="host.token_revoked" class="badge warn">Token gesperrt</span>
+            </div>
+            <div class="host-vulns" v-if="vulnSummary.length" style="margin-top:8px">
+              <a v-for="v in vulnSummary" :key="v.severity" :href="tabHref('vulns')" @click.prevent="selectTab('vulns')"
+                 class="host-vuln-chip" :title="v.count + ' CVE-Treffer: ' + v.label">
+                <SeverityBadge :severity="v.severity" /> <b>{{ fmt(v.count) }}</b>
+              </a>
             </div>
           </div>
           <div class="head-actions">
@@ -288,7 +326,14 @@ export default {
     return { host: null, parent: null, error: null, notice: null, busy: false, tabs: TABS };
   },
   computed: {
-    activeTab() { return TABS.some((t) => t.key === route.query.tab) ? route.query.tab : "packages"; },
+    activeTab() {
+      if (TABS.some((t) => t.key === route.query.tab)) return route.query.tab;
+      return this.host?.counts?.vulns ? "vulns" : "packages";
+    },
+    vulnSummary() {
+      const v = this.host?.vulns || {};
+      return SEVERITY_ORDER.filter((s) => v[s]).map((s) => ({ severity: s, count: v[s], label: severityLabel(s) }));
+    },
     currentTab() { return TABS.find((t) => t.key === this.activeTab); },
     activeContainers() { return (this.host?.containers || []).filter((c) => c.is_active); },
     admin() { return isAdmin(); },
@@ -308,6 +353,7 @@ export default {
     fmt: fmtNumber,
     title: hostTitle,
     hostHref(id) { return href(`/hosts/${id}`); },
+    tabHref(key) { return href(`/hosts/${this.host.id}`, { tab: key }); },
     short(id) { return id ? id.replace(/^sha256:/, "").slice(0, 12) : "–"; },
     count(t) { return this.host?.counts && t.key in this.host.counts ? this.host.counts[t.key] : null; },
     async revokeToken() {

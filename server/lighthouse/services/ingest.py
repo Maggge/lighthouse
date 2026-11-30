@@ -170,7 +170,7 @@ PORT_SPEC = EntitySpec(
 @dataclass
 class IngestContext:
     session: Session
-    scan: Scan
+    scan: Scan | None  # None for changes not caused by a scan (e.g. CVE matching)
     now: datetime = field(default_factory=utcnow)
     # entity_type -> Counter(added/changed/removed)
     stats: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
@@ -178,7 +178,7 @@ class IngestContext:
     def event(self, host_id: int, entity_type: str, key: str, action: str,
               old: str | None = None, new: str | None = None) -> None:
         self.session.add(ChangeEvent(
-            host_id=host_id, scan_id=self.scan.id, recorded_at=self.now,
+            host_id=host_id, scan_id=self.scan.id if self.scan else None, recorded_at=self.now,
             entity_type=entity_type, entity_key=key[:512], action=action,
             old_value=old, new_value=new,
         ))
@@ -438,4 +438,17 @@ def ingest_report(session: Session, host: Host, report: ScanReport) -> tuple[Sca
     host.is_active = True
     scan.change_count = ctx.change_count
     session.flush()
+    _enqueue_cve_matching(session, host)
     return scan, ctx.summary()
+
+
+def _enqueue_cve_matching(session: Session, host: Host) -> None:
+    """CVE matching runs in lighthouse-worker. The jobs are part of this transaction: if the scan
+    is committed, the matching is guaranteed to happen."""
+    from ..worker.queue import enqueue
+
+    ids = [host.id] + list(session.exec(
+        select(Host.id).where(Host.parent_id == host.id, Host.is_active)
+    ).all())
+    for host_id in ids:
+        enqueue(session, "cve.match_host", {"host_id": host_id}, dedup_key=f"cve.match_host:{host_id}", priority=80)

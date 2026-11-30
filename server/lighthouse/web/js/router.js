@@ -11,6 +11,8 @@ const ROUTES = [
   { name: "services", re: /^\/services$/ },
   { name: "hosts", re: /^\/hosts$/ },
   { name: "host", re: /^\/hosts\/(?<id>\d+)$/ },
+  { name: "vulns", re: /^\/vulns$/ },
+  { name: "vuln", re: /^\/vulns\/(?<id>CVE-\d{4}-\d+)$/i },
   { name: "users", re: /^\/users$/ },
   { name: "account", re: /^\/account$/ },
 ];

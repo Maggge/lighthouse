@@ -25,6 +25,7 @@ class HostRead(HostFactsBase, ContainerFieldsBase):
 class HostDetail(HostRead):
     containers: list[HostRead] = []
     counts: dict[str, int] = {}
+    vulns: dict[str, int] = {}  # severity -> number of CVE findings
 
 
 class PackageLocation(BaseModel):

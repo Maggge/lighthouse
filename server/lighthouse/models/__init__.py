@@ -4,31 +4,44 @@ from .base import as_utc, utcnow
 from .enrollment import EnrollmentHost, EnrollmentToken
 from .history import ChangeAction, ChangeEvent, EntityType, Scan
 from .host import Host, HostKind
+from .jobs import Job, JobSchedule, JobStatus, Worker
 from .network import IpAddress, NetworkInterface, Port, Subnet
 from .software import CronJob, HostSetting, Package, Service
 from .user import AuthSource, Role, User, UserSession
+from .vuln import Cve, FeedState, Severity, VulnAffected, VulnFinding, VulnRecord, VulnRecordCve
 
 __all__ = [
     "AuthSource",
     "ChangeAction",
     "ChangeEvent",
+    "Cve",
     "CronJob",
     "EnrollmentHost",
     "EnrollmentToken",
     "EntityType",
+    "FeedState",
     "Host",
     "HostKind",
     "HostSetting",
     "IpAddress",
+    "Job",
+    "JobSchedule",
+    "JobStatus",
     "NetworkInterface",
     "Package",
     "Port",
     "Role",
     "Scan",
     "Service",
+    "Severity",
     "Subnet",
     "User",
     "UserSession",
+    "VulnAffected",
+    "VulnFinding",
+    "VulnRecord",
+    "VulnRecordCve",
+    "Worker",
     "as_utc",
     "utcnow",
 ]

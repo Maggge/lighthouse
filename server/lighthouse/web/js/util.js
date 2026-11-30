@@ -112,3 +112,32 @@ export const Pager = {
   },
   methods: { fmt: fmtNumber },
 };
+
+// ---------------------------------------------------------------- CVE severities
+
+export const SEVERITY_ORDER = ["critical", "high", "medium", "low", "negligible", "unknown"];
+export const SEVERITY_LABEL = {
+  critical: "Kritisch",
+  high: "Hoch",
+  medium: "Mittel",
+  low: "Niedrig",
+  negligible: "Unwichtig",
+  unknown: "Unbewertet",
+};
+
+export function severityLabel(s) {
+  return SEVERITY_LABEL[s] || SEVERITY_LABEL.unknown;
+}
+
+export const SeverityBadge = {
+  props: { severity: String, score: { type: Number, default: null } },
+  template: `
+    <span class="sev" :class="'sev-' + (severity || 'unknown')" :title="score !== null ? 'CVSS ' + score.toFixed(1) : null">
+      {{ label }}<span v-if="score !== null" class="score">{{ score.toFixed(1) }}</span>
+    </span>`,
+  computed: { label() { return severityLabel(this.severity); } },
+};
+
+export const KevBadge = {
+  template: `<span class="badge kev" title="Laut CISA-Katalog (Known Exploited Vulnerabilities) wird diese Lücke aktiv ausgenutzt">aktiv ausgenutzt</span>`,
+};

@@ -18,6 +18,7 @@ from ..models import (
     Port,
     Scan,
     Service,
+    VulnFinding,
     as_utc,
 )
 from ..schemas.api import HostDetail, HostRead, StateAt
@@ -89,6 +90,10 @@ def get_host(host_id: int, session: SessionDep):
     }
     detail = HostDetail.model_validate(host)
     detail.containers = [HostRead.model_validate(c) for c in containers]
+    detail.vulns = dict(session.exec(
+        select(VulnFinding.severity, func.count()).where(VulnFinding.host_id == host_id).group_by(VulnFinding.severity)
+    ).all())
+    counts["vulns"] = sum(detail.vulns.values())
     detail.counts = counts
     return detail
 

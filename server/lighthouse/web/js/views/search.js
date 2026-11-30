@@ -1,11 +1,11 @@
-// Global search: hosts, containers, operating systems, packages, services, IPs, ports.
+// Global search: CVEs, hosts, containers, operating systems, packages, services, IPs, ports.
 
 import { api } from "../api.js";
 import { href, route } from "../router.js";
-import { fmtNumber, KindBadge, OsBadge, plural, stateClass } from "../util.js";
+import { fmtNumber, KevBadge, KindBadge, OsBadge, plural, SeverityBadge, stateClass } from "../util.js";
 
 export default {
-  components: { OsBadge, KindBadge },
+  components: { OsBadge, KindBadge, SeverityBadge, KevBadge },
   template: `
     <div class="page">
       <div class="page-head">
@@ -20,6 +20,17 @@ export default {
         Keine Treffer. Versionsbereiche sucht man direkt, z. B. <code>openssl &lt;3.0.15</code>.
       </div></div>
       <div v-else-if="result" class="results">
+        <section class="card" v-if="(result.cves || []).length">
+          <div class="section-head"><h2>Schwachstellen</h2><span class="badge">{{ result.cves.length }}</span></div>
+          <ul class="result-list">
+            <li v-for="c in result.cves" :key="c.id"><a :href="cveHref(c.id)">
+              <span class="grow"><strong class="mono">{{ c.id }}</strong> <KevBadge v-if="c.kev" />
+                <div class="muted small" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:420px">{{ c.summary }}</div></span>
+              <SeverityBadge :severity="c.severity" />
+              <span class="muted small nowrap">{{ c.hosts ? plural(c.hosts, 'System', 'Systeme') : 'nicht betroffen' }}</span>
+            </a></li>
+          </ul>
+        </section>
         <section class="card" v-if="result.hosts.length">
           <div class="section-head"><h2>Hosts</h2><span class="badge">{{ result.hosts.length }}</span></div>
           <ul class="result-list">
@@ -103,7 +114,7 @@ export default {
     q() { return route.query.q || ""; },
     total() {
       const r = this.result;
-      return r ? ["hosts", "containers", "os", "packages", "services", "addresses", "ports"].reduce((n, k) => n + r[k].length, 0) : 0;
+      return r ? ["cves", "hosts", "containers", "os", "packages", "services", "addresses", "ports"].reduce((n, k) => n + (r[k] || []).length, 0) : 0;
     },
     totalText() { return `${fmtNumber(this.total)} Treffer`; },
   },
@@ -126,6 +137,7 @@ export default {
         this.loading = false;
       }
     },
+    cveHref(id) { return href(`/vulns/${id}`); },
     hostHref(id) { return href(`/hosts/${id}`); },
     osHref(o) { return href("/hosts", { os_id: o.os_id, os_version_id: o.os_version_id, kind: "" }); },
     packageHref(p) { return href("/packages", { mode: "name", term: p.name }); },

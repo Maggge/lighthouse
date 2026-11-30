@@ -3,10 +3,10 @@
 import { api, isAdmin } from "../api.js";
 import AddHostDialog from "./add-host-dialog.js";
 import { go, href, route } from "../router.js";
-import { ago, hostTitle, KindBadge, OsBadge, stateClass } from "../util.js";
+import { ago, fmtNumber, hostTitle, KindBadge, OsBadge, SeverityBadge, stateClass } from "../util.js";
 
 export default {
-  components: { OsBadge, KindBadge, AddHostDialog },
+  components: { OsBadge, KindBadge, AddHostDialog, SeverityBadge },
   template: `
     <div class="page">
       <div class="page-head">
@@ -48,7 +48,7 @@ export default {
         <div v-else class="table-wrap">
           <table>
             <thead><tr>
-              <th>Name</th><th>Typ</th><th>Betriebssystem</th><th>Kernel / Image</th><th>Arch</th><th>Zuletzt gesehen</th><th>Status</th>
+              <th>Name</th><th>Typ</th><th>Betriebssystem</th><th>Kernel / Image</th><th>Arch</th><th>Schwachstellen</th><th>Zuletzt gesehen</th><th>Status</th>
             </tr></thead>
             <tbody>
               <tr v-for="h in rows" :key="h.id" class="clickable" @click="open(h)">
@@ -60,6 +60,12 @@ export default {
                 <td><OsBadge :os="h" /></td>
                 <td class="mono small">{{ h.kind === 'container' ? h.image : h.kernel_release }}</td>
                 <td class="mono small muted">{{ h.architecture }}</td>
+                <td class="nowrap">
+                  <a v-if="vulns[h.id]" :href="vulnHref(h.id)" @click.stop class="host-vuln-chip"
+                     :title="vulns[h.id].total + ' Treffer, ' + vulns[h.id].fixable + ' mit Update'">
+                    <SeverityBadge :severity="vulns[h.id].worst" /> {{ fmtNumber(vulns[h.id].total) }}
+                  </a>
+                </td>
                 <td class="nowrap" :title="h.last_seen">{{ ago(h.last_seen) }}</td>
                 <td>
                   <span v-if="!h.is_active" class="badge danger">entfernt</span>
@@ -74,7 +80,9 @@ export default {
       </div>
     </div>`,
   data() {
-    return { form: this.formFromRoute(), rows: null, parents: {}, osList: [], loading: false, error: null, limit: 1000 };
+    return {
+      form: this.formFromRoute(), rows: null, parents: {}, osList: [], loading: false, error: null, limit: 1000, vulns: {},
+    };
   },
   computed: {
     admin() { return isAdmin(); },
@@ -92,6 +100,14 @@ export default {
   },
   methods: {
     ago,
+    fmtNumber,
+    vulnHref(id) { return href(`/hosts/${id}`, { tab: "vulns" }); },
+    async loadVulns() {
+      try {
+        const list = await api("/vulns/hosts");
+        this.vulns = Object.fromEntries(list.map((v) => [v.host_id, v]));
+      } catch { /* column stays empty */ }
+    },
     stateClass,
     title: hostTitle,
     formFromRoute() {
@@ -121,6 +137,7 @@ export default {
         const fetched = await Promise.all(missing.map((id) => api(`/hosts/${id}`).catch(() => null)));
         for (const h of [...rows, ...fetched.filter(Boolean)]) this.parents[h.id] = h.hostname;
         this.rows = rows;
+        this.loadVulns();
       } catch (e) {
         this.error = e.message;
       } finally {

@@ -2,11 +2,12 @@
 
 Inventar für Linux-Server und -Clients: Betriebssystem, Kernel, installierte Pakete, systemd-Units,
 Cronjobs, Einstellungen (Autoupdate, SSH, SELinux …), IP-Adressen und Subnetze, offene Ports sowie
-Docker-/Podman-Container. Alle Änderungen landen in einer Historie. Das Inventar ist die Grundlage für
-ein Dashboard und einen CVE-Tracker.
+Docker-/Podman-Container. Alle Änderungen landen in einer Historie. Ein CVE-Tracker gleicht die Pakete
+mit den Sicherheitsdaten der Distributionen ab.
 
 - **Server:** FastAPI + SQLModel, SQLite (Standard) oder MariaDB, Migrationen mit Alembic
 - **Agent:** ein Python-Skript ohne Abhängigkeiten (Python ≥ 3.6), läuft täglich als systemd-OneShot
+- **Worker:** Hintergrundprozess für CVE-Daten und Abgleich (später auch Mails), beliebig oft startbar
 
 ## Server
 
@@ -16,6 +17,7 @@ cp .env.example .env
 uv run alembic upgrade head
 uv run lighthouse-admin create-user <name>    # erster Admin, fragt nach dem Passwort
 uv run uvicorn lighthouse.main:app --host 0.0.0.0 --port 8000
+uv run lighthouse-worker                      # zweites Terminal / eigener Dienst, siehe Worker
 ```
 
 Webinterface: `http://localhost:8000/`, API-Doku: `http://localhost:8000/docs`
@@ -32,6 +34,9 @@ Konfiguration über Umgebungsvariablen oder `.env`:
 | `LIGHTHOUSE_COOKIE_SECURE` | `Secure`-Flag des Sitzungs-Cookies; Standard: nur bei Aufruf über https |
 | `LIGHTHOUSE_LOCAL_LOGIN` | `false` erlaubt nur noch die Anmeldung über Microsoft |
 | `LIGHTHOUSE_ENTRA_*`, `LIGHTHOUSE_PUBLIC_URL` | Microsoft-Entra-Anmeldung, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung) |
+| `LIGHTHOUSE_CVE_SYNC_HOURS` | Abstand der CVE-Aktualisierung in Stunden (6), `0` = nur manuell |
+| `LIGHTHOUSE_CVE_INCLUDE_NEGLIGIBLE` | Auch CVEs, die die Distribution als irrelevant einstuft (Debian „unimportant“); Standard aus |
+| `LIGHTHOUSE_OSV_URL`, `LIGHTHOUSE_CVE_TMP_DIR` | OSV-Spiegel statt osv-vulnerabilities.storage.googleapis.com; Verzeichnis für Downloads (Ubuntu ~1 GB) |
 
 **MariaDB:** Die Datenbank leer anlegen (`CREATE DATABASE lighthouse`), dann `alembic upgrade head`.
 Die Tabellen werden mit `utf8mb4_bin` erzeugt. Eindeutige Schlüssel unterscheiden damit Groß- und
@@ -125,6 +130,73 @@ Ein Entra-Login übernimmt nie ein lokales Passwort-Konto mit demselben Namen.
 Technik: OpenID Connect (Authorization Code Flow mit PKCE und Client-Secret). Das ID-Token wird gegen
 die Signaturschlüssel des Tenants geprüft, außerdem Aussteller, Audience, Ablauf und Nonce.
 
+## Worker
+
+Länger laufende Arbeit erledigt `lighthouse-worker`, nicht der Webserver: CVE-Daten laden und Hosts
+abgleichen, später auch Mail-Benachrichtigungen. Die Aufgaben (Jobs) liegen in einer Tabelle der
+vorhandenen Datenbank, es braucht also keine zusätzliche Infrastruktur.
+
+```bash
+uv run lighthouse-worker                     # alle Job-Arten, 2 Threads
+uv run lighthouse-worker -c 4 --kinds 'cve.*'
+uv run lighthouse-admin jobs                 # Queue, Fehler, aktive Worker
+```
+
+- **Skalierung:** Beliebig viele Worker, auch auf anderen Rechnern mit Zugriff auf die Datenbank. Jeder
+  Job wird genau einem Worker zugeteilt. Echte Parallelität bietet MariaDB, bei SQLite reicht ein Worker.
+- **Ausfallsicherheit:**
+  - Ein abgestürzter Worker gibt seine Jobs nach Ablauf der Lease (`--lease`, Standard 5 Minuten) an
+    die anderen ab.
+  - Fehlgeschlagene Jobs werden mit wachsendem Abstand wiederholt.
+  - `SIGTERM` lässt laufende Jobs fertig laufen.
+- **Zeitpläne:** Wiederkehrende Jobs (CVE-Aktualisierung, Aufräumen) legt genau einer der Worker an.
+- **Warnung:** Läuft kein Worker, zeigt die Seite *Schwachstellen* einen Hinweis.
+- **Als Dienst:** Die Vorlage `deploy/lighthouse-worker@.service` startet mehrere Instanzen mit
+  `systemctl enable --now lighthouse-worker@1 lighthouse-worker@2`. Pfad, Benutzer und Arbeitsverzeichnis
+  vorher anpassen.
+
+## CVE-Tracker
+
+Menüpunkt *Schwachstellen*: welche bekannten Lücken (CVEs) in installierten Paketen stecken, auf welchen
+Systemen und ob die Distribution ein Update dafür hat. Es gibt sie auch als Reiter auf jeder Host-Seite.
+
+**Woher die Daten kommen:** Abgeglichen wird gegen die Sicherheitsdaten der Distributionen selbst, nicht
+gegen Upstream-Versionen. Debian behebt z. B. CVE-2024-6119 in `3.0.14-1~deb12u2`, ohne auf OpenSSL 3.0.15
+zu wechseln. Ein Vergleich mit „< 3.0.15“ würde fast jeden Host fälschlich als verwundbar melden.
+
+| Distribution | Quelle (über [OSV.dev](https://osv.dev)) | Abgleich über |
+|---|---|---|
+| Debian, Ubuntu | Debian Security Tracker, Ubuntu CVE Tracker | Quellpaket + Debian-Version |
+| Alpine | Alpine secdb | Origin-Paket + apk-Version |
+| Rocky, AlmaLinux, RHEL | RLSA / ALSA / RHSA | Binär-RPM + `epoch:version-release` |
+| Fedora, Arch, Void, … | keine Daten in OSV | werden als „nicht abgedeckt“ angezeigt |
+
+Zusätzlich markiert der [CISA-KEV-Katalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+Lücken, die nachweislich aktiv ausgenutzt werden. Sie stehen in den Listen oben.
+
+**Ablauf:**
+1. Alle 6 Stunden lädt der Worker die Änderungen. Beim ersten Mal lädt er das komplette Paket der
+   Distribution (Debian ~90 MB, Ubuntu ~850 MB, die übrigen < 30 MB).
+2. Gespeichert werden nur die Releases, die in der Flotte laufen (z. B. Debian 12 und 13). Taucht ein
+   Host mit einem neuen Release auf, werden dessen Daten automatisch nachgeladen.
+3. Nach jedem Scan und jeder Aktualisierung gleicht der Worker die Pakete des Hosts ab. Neue und
+   behobene Lücken landen in der Historie (`vulnerability`).
+
+**Details:**
+- **Pakete in Containern:** Container werden mit ihrem eigenen Betriebssystem geprüft. Kernel-Pakete in
+  Containern (`linux-libc-dev`, `kernel-headers`) werden ignoriert, weil der Kernel des Hosts läuft.
+- **Schwere:**
+  - Angezeigt wird die Einstufung der Distribution (Debian-Urgency, Ubuntu-Priorität, Red-Hat-Impact).
+  - Fehlt sie, wird die Schwere aus CVSS berechnet.
+  - Debians „unimportant“ ist standardmäßig ausgeblendet.
+- **„Noch kein Fix“:** Die Distribution kennt die Lücke, hat aber noch kein Update oder will keines
+  liefern (z. B. Debian „no-dsa“).
+
+```bash
+uv run lighthouse-admin cve-sync --wait      # jetzt aktualisieren und warten
+uv run lighthouse-admin cve-sync --full      # alles neu laden
+```
+
 ## Agent
 
 Im Webinterface unter *Hosts → Host hinzufügen* den Befehl kopieren und auf dem neuen Host ausführen:
@@ -201,6 +273,11 @@ neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abscha
 | `change_event` | **Historie**: `added` / `changed` / `removed` pro Element mit Zeitstempel |
 | `app_user`, `user_session` | Benutzer (lokal/Entra, Rolle) und Browser-Sitzungen |
 | `enrollment_token`, `enrollment_host` | Install-Tokens aus „Host hinzufügen“ und welche Hosts sie verwendet haben |
+| `vuln_record`, `vuln_affected`, `vuln_record_cve` | OSV-Datensätze: betroffene Pakete und Versionsbereiche pro Release, zugehörige CVEs |
+| `cve` | Pro CVE: Beschreibung, CVSS, aktiv ausgenutzt (KEV) |
+| `vuln_finding` | Aktueller Stand: Host + CVE + Paket, installierte und behebende Version |
+| `feed_state` | Stand der Datenquellen (letzte Aktualisierung, geladene Releases, Fehler) |
+| `job`, `job_schedule`, `worker` | Job-Queue, wiederkehrende Jobs, aktive Worker |
 
 ### Historie
 
@@ -246,6 +323,11 @@ Cookie brauchen zusätzlich den Header `X-Requested-With: lighthouse` (CSRF-Schu
 | `GET/POST /api/v1/users`, `PATCH/DELETE /api/v1/users/{id}`, `DELETE /api/v1/users/{id}/sessions` | Benutzer (Admin) |
 | `POST /api/v1/enrollment-tokens`, `GET`/`DELETE /api/v1/enrollment-tokens/{id}` | Install-Tokens und Registrierungsstatus (Admin) |
 | `GET /api/v1/agent/install.sh`, `GET /api/v1/agent/lighthouse_agent.py` | Installer und Agent (öffentlich, ohne Geheimnisse) |
+| `GET /api/v1/vulns?severity=critical,high&fixable=true&kev=true` | CVEs gruppiert, sortiert nach aktiv ausgenutzt, Schwere, Anzahl Hosts |
+| `GET /api/v1/vulns/summary`, `/vulns/hosts`, `/vulns/{CVE-ID}` | Kennzahlen, Treffer pro Host, Details einer CVE |
+| `GET /api/v1/hosts/{id}/vulns` | Treffer eines Hosts |
+| `GET /api/v1/vulns-feeds`, `POST /api/v1/vulns-feeds/sync` | Datenquellen und Worker; Aktualisierung starten (Admin) |
+| `GET /api/v1/jobs`, `/jobs/status`, `POST /api/v1/jobs/{id}/retry` | Job-Queue (Admin) |
 
 ### Versionsbereiche
 

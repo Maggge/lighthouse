@@ -29,6 +29,7 @@ def engine(tmp_path):
 def client(engine, monkeypatch):
     monkeypatch.setenv("LIGHTHOUSE_ENROLLMENT_KEY", ENROLL)
     monkeypatch.setenv("LIGHTHOUSE_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setenv("LIGHTHOUSE_CVE_SYNC_HOURS", "0")  # no scheduled downloads in tests
     get_settings.cache_clear()
     db.set_engine(engine)
     from lighthouse.main import app

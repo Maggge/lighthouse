@@ -46,6 +46,18 @@ class Settings(BaseSettings):
     # Empty = only users an admin created beforehand can log in.
     entra_default_role: Literal["", "admin", "viewer"] = ""
 
+    # --- CVE tracker (runs in lighthouse-worker)
+    # Hours between CVE data syncs (OSV.dev, CISA KEV). 0 = only manually.
+    cve_sync_hours: int = 6
+    # OSV bulk data; can point to an internal mirror with the same layout.
+    osv_url: str = "https://osv-vulnerabilities.storage.googleapis.com"
+    kev_url: str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    # Download/parse directory for the OSV zip files (default: system temp dir). Ubuntu needs ~1 GB.
+    cve_tmp_dir: str | None = None
+    # Also report CVEs the distribution rates as irrelevant (Debian "unimportant", Ubuntu
+    # "negligible"). Off: these would add thousands of findings per host.
+    cve_include_negligible: bool = False
+
     @property
     def entra_enabled(self) -> bool:
         return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)

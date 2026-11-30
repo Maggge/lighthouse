@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, distinct, func
 from sqlmodel import select
 
-from ..models import Host, HostKind, IpAddress, NetworkInterface, Package, Port, Scan, Service, Subnet
+from ..models import Cve, Host, HostKind, IpAddress, NetworkInterface, Package, Port, Scan, Service, Subnet, VulnFinding
 from ..schemas.api import HostRead
 from ..security import SessionDep, require_user
 from .filters import contains_ci
@@ -177,11 +177,29 @@ def search(session: SessionDep, q: str = Query(..., min_length=1), limit: int = 
         .order_by(Host.hostname, Port.protocol).limit(limit)
     ).all() if q.isdigit() and int(q) < 65536 else []
 
+    # "CVE-2024-6119", "cve-2024", "2024-6119"
+    cve_rows = []
+    m = re.fullmatch(r"(?i)(?:cve-?)?(\d{4})(?:-(\d*))?", q)
+    if m and (ql.startswith("cve") or m.group(2) is not None):
+        pattern = f"CVE-{m.group(1)}" + (f"-{m.group(2)}" if m.group(2) is not None else "")
+        affected_hosts = func.count(distinct(case((Host.is_active, VulnFinding.host_id))))
+        cve_rows = session.exec(
+            select(Cve.id, Cve.severity, Cve.summary, Cve.kev, affected_hosts)
+            .outerjoin(VulnFinding, VulnFinding.cve_id == Cve.id)
+            .outerjoin(Host, Host.id == VulnFinding.host_id)
+            .where(Cve.id.like(f"{pattern}%"))
+            .group_by(Cve.id, Cve.severity, Cve.summary, Cve.kev)
+            .order_by(case((Cve.id == pattern, 0), else_=1), affected_hosts.desc(), Cve.id.desc())
+            .limit(limit)
+        ).all()
+
     def where(h: Host) -> dict:
         return {"host_id": h.id, "kind": h.kind, "hostname": h.hostname, "container_name": h.container_name}
 
     return {
         "query": q,
+        "cves": [{"id": i, "severity": sv, "summary": sm, "kev": k, "hosts": nh or 0}
+                 for i, sv, sm, k, nh in cve_rows],
         "hosts": [HostRead.model_validate(h) for h in hosts],
         "containers": [{**HostRead.model_validate(h).model_dump(), "parent_hostname": ph} for h, ph in containers],
         "os": [

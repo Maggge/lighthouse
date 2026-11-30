@@ -24,6 +24,8 @@ def make_engine(url: str, echo: bool = False) -> Engine:
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA journal_mode=WAL")
+            # web server and worker(s) write concurrently: wait for the lock instead of failing
+            cur.execute("PRAGMA busy_timeout=30000")
             cur.close()
 
         return engine

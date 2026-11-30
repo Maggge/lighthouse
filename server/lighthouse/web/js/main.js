@@ -11,6 +11,8 @@ import PackagesView from "./views/packages.js";
 import SearchView from "./views/search.js";
 import ServicesView from "./views/services.js";
 import UsersView from "./views/users.js";
+import VulnView from "./views/vuln.js";
+import VulnsView from "./views/vulns.js";
 
 const VIEWS = {
   map: MapView,
@@ -19,6 +21,8 @@ const VIEWS = {
   services: ServicesView,
   hosts: HostsView,
   host: HostView,
+  vulns: VulnsView,
+  vuln: VulnView,
   users: UsersView,
   account: AccountView,
 };
@@ -38,6 +42,7 @@ const App = {
           <a href="#/map" :class="{active: route.name === 'map'}">Nodemap</a>
           <a href="#/hosts" :class="{active: route.name === 'hosts' || route.name === 'host'}">Hosts</a>
           <a href="#/packages" :class="{active: route.name === 'packages'}">Pakete</a>
+          <a href="#/vulns" :class="{active: route.name === 'vulns' || route.name === 'vuln'}">Schwachstellen</a>
           <a v-if="admin" href="#/users" :class="{active: route.name === 'users'}">Benutzer</a>
         </nav>
         <form class="topsearch" @submit.prevent="submitSearch" role="search">
@@ -77,13 +82,19 @@ const App = {
       return ((parts[0]?.[0] || "") + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase() || "?";
     },
     // the host page is re-created per host; other views react to query changes themselves
-    viewKey() { return route.name === "host" ? `host-${route.params.id}` : route.name; },
+    viewKey() {
+      if (route.name === "host") return `host-${route.params.id}`;
+      if (route.name === "vuln") return `vuln-${route.params.id}`;
+      return route.name;
+    },
   },
   watch: {
     "route.query.q": { immediate: true, handler(v) { if (route.name === "search") this.q = v || ""; } },
     "route.name"(name) { if (name !== "search") this.q = ""; },
     "session.user"(user) { if (!user) this.summary = null; },
   },
+  mounted() { this.observeTopbar(); },
+  updated() { this.observeTopbar(); },
   created() {
     onUnauthorized(() => { session.user = null; });
     this.checkSession();
@@ -118,9 +129,25 @@ const App = {
       this.loadSummary();
     },
     logout,
+    // full-height pages (node map) need the real height of the top bar, which wraps on phones
+    observeTopbar() {
+      const bar = document.querySelector(".topbar");
+      if (!bar || bar === this.observedBar) return;
+      this.observedBar = bar;
+      this.topbarObserver?.disconnect();
+      this.topbarObserver = new ResizeObserver(() => {
+        document.documentElement.style.setProperty("--topbar-actual", `${bar.offsetHeight}px`);
+      });
+      this.topbarObserver.observe(bar);
+    },
     submitSearch() {
       const q = this.q.trim();
       if (!q) return;
+      if (/^CVE-\d{4}-\d{4,}$/i.test(q)) {
+        go(`/vulns/${q.toUpperCase()}`);
+        this.$refs.search.blur();
+        return;
+      }
       const m = q.match(PACKAGE_RANGE);
       if (m) go("/packages", { mode: "name", term: m[1], version: m[2].replace(/\s+/g, "") });
       else go("/search", { q });
