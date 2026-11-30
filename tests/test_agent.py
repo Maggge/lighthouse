@@ -460,3 +460,71 @@ def test_poll_triggers_self_update(agent_conf, monkeypatch):
     server.get = get
     assert agent.main(["-c", conf, "--poll"]) == 0
     assert updates == [({"version": "9.9.0", "sha256": "x"}, ["-c", conf, "--poll"])] and collected == []
+
+
+# --------------------------------------------------------------------------- container runtimes in use
+
+@pytest.fixture
+def runtimes_env(tmp_path, monkeypatch):
+    """docker and podman installed, agent runs as root; all paths below tmp_path."""
+    import collections
+
+    Pw = collections.namedtuple("Pw", "pw_name pw_dir")
+    users = {1000: Pw("anna", str(tmp_path / "home/anna")), 1764600004: Pw("markus", str(tmp_path / "home/markus"))}
+    for uid in users:
+        (tmp_path / "run/user" / str(uid)).mkdir(parents=True)
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(agent.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: users[uid])
+    monkeypatch.setattr(agent, "run", lambda cmd, **kw: "Docker version 27.1.1" if cmd[:2] == ["docker", "--version"] else None)
+    monkeypatch.setattr(agent, "DOCKER_SOCKET", str(tmp_path / "docker.sock"))
+    monkeypatch.setattr(agent, "DOCKER_DATA", str(tmp_path / "docker/containers"))
+    monkeypatch.setattr(agent, "PODMAN_STORAGE_CONF", str(tmp_path / "storage.conf"))
+    monkeypatch.setattr(agent, "PODMAN_ROOT_STORAGE", str(tmp_path / "containers/storage"))
+    monkeypatch.setattr(agent, "RUN_USER_DIRS", str(tmp_path / "run/user/*"))
+    return tmp_path
+
+
+def used_storage(path):
+    write(path, "overlay-containers/containers.json", "[]")
+
+
+def labels(runtimes):
+    return sorted((r.name, r.user or "", r.error is not None) for r in runtimes)
+
+
+def test_unused_runtimes_are_skipped(runtimes_env):
+    # podman installed (Fedora: toolbox) but never used, docker CLI without daemon or containers
+    assert agent.detect_runtimes(True) == []
+
+
+def test_runtimes_in_use_are_scanned(runtimes_env):
+    root = runtimes_env
+    write(root, "docker.sock", "")
+    used_storage(root / "containers/storage")
+    used_storage(root / "home/anna/.local/share/containers/storage")  # markus never used podman
+    assert labels(agent.detect_runtimes(True)) == [("docker", "", False), ("podman", "", False),
+                                                   ("podman", "anna", False)]
+    assert labels(agent.detect_runtimes(False)) == [("docker", "", False), ("podman", "", False)]
+
+
+def test_custom_graphroot(runtimes_env):
+    root = runtimes_env
+    write(root, "storage.conf", '[storage]\ndriver = "overlay"\ngraphroot = "{}"\n'.format(root / "data/podman"))
+    used_storage(root / "data/podman")
+    assert labels(agent.detect_runtimes(False)) == [("podman", "", False)]
+
+
+def test_docker_daemon_down_with_containers_reports_error(runtimes_env):
+    root = runtimes_env
+    (root / "docker/containers/abc123").mkdir(parents=True)
+    errors = {}
+    assert agent.collect_containers(False, errors) == []
+    assert errors == {"containers:docker": "docker: docker daemon not running (1 containers on disk)"}
+
+
+def test_runtime_errors_say_why(runtimes_env, monkeypatch):
+    runtime = agent.Runtime("podman", ["podman"], rootless=False)
+    monkeypatch.setattr(agent, "run_err", lambda cmd, timeout=60: (None, "exit 125: cannot find mappings for user markus"))
+    with pytest.raises(RuntimeError, match="podman ps failed: exit 125: cannot find mappings"):
+        agent._inspect(runtime)

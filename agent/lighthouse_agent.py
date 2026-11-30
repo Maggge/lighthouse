@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timezone
 
-AGENT_VERSION = "0.5.0"
+AGENT_VERSION = "0.5.1"
 DEFAULT_CONFIG = "/etc/lighthouse/agent.conf"
 
 log = logging.getLogger("lighthouse-agent")
@@ -97,6 +97,25 @@ def run_rc(cmd, timeout=60):
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
     return proc.returncode, proc.stdout
+
+
+def run_err(cmd, timeout=60):
+    """Run a command; returns (stdout, None) or (None, why it failed) for error messages."""
+    if not shutil.which(cmd[0]):
+        return None, "{} not found".format(cmd[0])
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+            env=dict(os.environ, LC_ALL="C", LANG="C"), encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timeout after {} s".format(timeout)
+    except OSError as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, "exit {}{}".format(proc.returncode, ": " + lines[-1].strip()[:300] if lines else "")
+    return proc.stdout, None
 
 
 def read_file(path, default=None):
@@ -729,50 +748,107 @@ def collect_ports(ignore_ephemeral_loopback=True):
 
 
 class Runtime:
-    def __init__(self, name, prefix, rootless, user=None):
+    def __init__(self, name, prefix, rootless, user=None, error=None):
         self.name = name  # docker | podman
         self.prefix = prefix  # command prefix, e.g. ["runuser", "-u", "bob", "--", "env", ..., "podman"]
         self.rootless = rootless
         self.user = user
+        self.error = error  # set: cannot be queried, but has containers (server keeps them)
 
     def cmd(self, *args):
         return self.prefix + list(args)
 
 
+DOCKER_SOCKET = "/var/run/docker.sock"
+DOCKER_DATA = "/var/lib/docker/containers"
+PODMAN_STORAGE_CONF = "/etc/containers/storage.conf"
+PODMAN_ROOT_STORAGE = "/var/lib/containers/storage"
+RUN_USER_DIRS = "/run/user/*"
+
+
+def docker_runtime():
+    """Docker if its daemon can be reached. A CLI without daemon is ignored, unless containers
+    exist on disk: then an error, so the server does not mark them as removed."""
+    if not shutil.which("docker"):
+        return None
+    version = run(["docker", "--version"]) or ""
+    if "podman" in version.lower():  # podman-docker shim -> handled as podman
+        return None
+    if os.environ.get("DOCKER_HOST") or os.path.exists(DOCKER_SOCKET):
+        return Runtime("docker", ["docker"], rootless=False)
+    try:
+        on_disk = len(os.listdir(DOCKER_DATA))
+    except OSError:
+        on_disk = 0
+    if on_disk:
+        return Runtime("docker", ["docker"], rootless=False,
+                       error="docker daemon not running ({} containers on disk)".format(on_disk))
+    return None
+
+
+def has_podman_storage(graphroot):
+    """True if podman was used with this storage (it keeps a containers.json per driver).
+    Querying an unused podman would create the storage, or fail (no subuid mapping …)."""
+    try:
+        return bool(glob.glob(os.path.join(graphroot, "*-containers", "containers.json")))
+    except OSError:
+        return False
+
+
+def podman_graphroot(conf, default):
+    m = re.search(r'^\s*graphroot\s*=\s*["\']([^"\']+)["\']', read_file(conf) or "", re.M)
+    return m.group(1) if m else default
+
+
+def user_podman_storage(home):
+    return podman_graphroot(os.path.join(home, ".config/containers/storage.conf"),
+                            os.path.join(home, ".local/share/containers/storage"))
+
+
 def detect_runtimes(scan_rootless):
     runtimes = []
     is_root = os.geteuid() == 0
-    if shutil.which("docker"):
-        version = run(["docker", "--version"]) or ""
-        if "podman" not in version.lower():  # podman-docker shim -> handled as podman
-            runtimes.append(Runtime("docker", ["docker"], rootless=False))
-    if shutil.which("podman"):
-        runtimes.append(Runtime("podman", ["podman"], rootless=not is_root,
-                                user=None if is_root else pwd.getpwuid(os.geteuid()).pw_name))
-        if is_root and scan_rootless and shutil.which("runuser"):
-            for path in sorted(glob.glob("/run/user/*")):
-                uid = os.path.basename(path)
-                if not uid.isdigit() or int(uid) < 1000:
-                    continue
-                try:
-                    user = pwd.getpwuid(int(uid)).pw_name
-                except KeyError:
-                    continue
-                prefix = ["runuser", "-u", user, "--", "env", "XDG_RUNTIME_DIR=" + path, "podman"]
-                runtimes.append(Runtime("podman", prefix, rootless=True, user=user))
+    docker = docker_runtime()
+    if docker:
+        runtimes.append(docker)
+    if not shutil.which("podman"):
+        return runtimes
+    if is_root:
+        if has_podman_storage(podman_graphroot(PODMAN_STORAGE_CONF, PODMAN_ROOT_STORAGE)):
+            runtimes.append(Runtime("podman", ["podman"], rootless=False))
+    else:
+        me = pwd.getpwuid(os.geteuid())
+        if has_podman_storage(user_podman_storage(me.pw_dir)):
+            runtimes.append(Runtime("podman", ["podman"], rootless=True, user=me.pw_name))
+    if is_root and scan_rootless and shutil.which("runuser"):
+        # rootless podman of logged-in users, only of those who actually use podman
+        for path in sorted(glob.glob(RUN_USER_DIRS)):
+            uid = os.path.basename(path)
+            if not uid.isdigit() or int(uid) < 1000:
+                continue
+            try:
+                entry = pwd.getpwuid(int(uid))
+            except KeyError:
+                continue
+            if not has_podman_storage(user_podman_storage(entry.pw_dir)):
+                continue
+            prefix = ["runuser", "-u", entry.pw_name, "--", "env", "XDG_RUNTIME_DIR=" + path, "podman"]
+            runtimes.append(Runtime("podman", prefix, rootless=True, user=entry.pw_name))
     return runtimes
 
 
 def _inspect(runtime):
-    ids = run(runtime.cmd("ps", "-a", "-q", "--no-trunc"), timeout=60)
+    if runtime.error:
+        raise RuntimeError(runtime.error)
+    ids, error = run_err(runtime.cmd("ps", "-a", "-q", "--no-trunc"), timeout=60)
     if ids is None:
-        raise RuntimeError("{} ps failed".format(" ".join(runtime.prefix)))
+        raise RuntimeError("{} ps failed: {}".format(runtime.name, error))
     ids = ids.split()
     if not ids:
         return []
-    out = run(runtime.cmd("inspect", *ids), timeout=120)
+    out, error = run_err(runtime.cmd("inspect", *ids), timeout=120)
     if out is None:
-        raise RuntimeError("{} inspect failed".format(runtime.name))
+        raise RuntimeError("{} inspect failed: {}".format(runtime.name, error))
     return json.loads(out)
 
 
