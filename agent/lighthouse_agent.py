@@ -13,6 +13,7 @@ Standard library only, compatible with Python 3.6+ (RHEL/Rocky 8 platform-python
 
 import argparse
 import configparser
+import errno
 import glob
 import gzip
 import ipaddress
@@ -25,14 +26,17 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timezone
 
-AGENT_VERSION = "0.2.0"
+AGENT_VERSION = "0.3.0"
 DEFAULT_CONFIG = "/etc/lighthouse/agent.conf"
 
 log = logging.getLogger("lighthouse-agent")
@@ -894,6 +898,239 @@ def build_report(cfg, scan_containers=True):
     return report
 
 
+# =============================================================================== network scan
+#
+# Optional (switched on per host in the Lighthouse web interface): finds devices in the
+# host's own networks and their open TCP ports, so that machines without an agent show up.
+
+SCAN_PORTS = (
+    21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 135, 139, 143, 389, 443, 445, 465, 515, 548, 554, 587, 631,
+    636, 873, 993, 995, 1080, 1433, 1521, 1723, 1883, 2049, 2375, 2376, 3000, 3128, 3306, 3389, 5000, 5001,
+    5060, 5432, 5601, 5672, 5900, 5985, 5986, 6379, 6443, 7001, 8000, 8006, 8008, 8080, 8081, 8086, 8088,
+    8123, 8443, 8883, 8888, 9000, 9090, 9091, 9100, 9200, 9443, 10000, 10250, 11211, 15672, 27017, 32400,
+)
+# a refused connection also proves that a host is there
+DISCOVERY_PORTS = (22, 80, 443, 445, 139, 3389, 8080, 9100, 53, 5000, 8443, 62078)
+MAX_SCAN_ADDRESSES = 4096  # all subnets together
+MIN_PREFIX = 22  # /22 = 1024 addresses; larger networks must be configured explicitly in smaller parts
+# container, VM and VPN interfaces are not scanned automatically
+SKIP_SCAN_IFACE = re.compile(r"^(lo|docker\d*|br-[0-9a-f]{12}|podman\d*|cni.*|virbr\d*|lxcbr\d*|lxdbr\d*|"
+                             r"veth.*|flannel.*|cali.*|vxlan.*|tun\d*|tap\d*|wg\d*|tailscale\d*|zt.*)$")
+
+
+def scan_targets(interfaces, wanted, own_addresses):
+    """Subnets to scan: ``wanted`` CIDRs, or (empty) the IPv4 networks of the host's interfaces.
+    Returns (targets [(network, interface)], skipped [{"cidr", "reason"}])."""
+    targets, skipped = [], []
+    if wanted:
+        for cidr in wanted:
+            try:
+                targets.append((ipaddress.ip_network(cidr, strict=False), None))
+            except ValueError:
+                skipped.append({"cidr": cidr, "reason": "ungültiges Netz"})
+    else:
+        for iface in interfaces or []:
+            if SKIP_SCAN_IFACE.match(iface.get("name") or ""):
+                continue
+            for a in iface.get("addresses") or []:
+                if a.get("scope") not in (None, "global") or ":" in a["address"]:
+                    continue
+                net = ipaddress.ip_interface("{}/{}".format(a["address"], a["prefix_len"])).network
+                targets.append((net, iface["name"]))
+    result, seen, total = [], set(), 0
+    for net, iface in targets:
+        if net.version != 4 or net in seen:
+            continue
+        seen.add(net)
+        if net.prefixlen < MIN_PREFIX:
+            skipped.append({"cidr": str(net), "reason": "zu groß (mehr als /{}), bitte kleinere Netze angeben".format(MIN_PREFIX)})
+            continue
+        size = max(1, net.num_addresses - 2) if net.prefixlen < 31 else net.num_addresses
+        if total + size > MAX_SCAN_ADDRESSES:
+            skipped.append({"cidr": str(net), "reason": "Grenze von {} Adressen erreicht".format(MAX_SCAN_ADDRESSES)})
+            continue
+        total += size
+        result.append((net, iface))
+    return result, skipped
+
+
+def _checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    s = sum(struct.unpack("!{}H".format(len(data) // 2), data))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return ~s & 0xFFFF
+
+
+def icmp_sweep(addresses, timeout=1.5):
+    """Ping all addresses at once over a raw socket (needs root). None if not permitted."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    except (OSError, PermissionError):
+        return None
+    ident = os.getpid() & 0xFFFF
+    wanted = set(addresses)
+    alive = set()
+    try:
+        for seq, addr in enumerate(addresses):
+            header = struct.pack("!BBHHH", 8, 0, 0, ident, seq & 0xFFFF)
+            payload = b"lighthouse"
+            packet = struct.pack("!BBHHH", 8, 0, _checksum(header + payload), ident, seq & 0xFFFF) + payload
+            try:
+                sock.sendto(packet, (addr, 0))
+            except OSError:
+                pass
+            if seq % 64 == 63:
+                time.sleep(0.01)  # don't flood the network
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            sock.settimeout(max(0.05, deadline - time.time()))
+            try:
+                data, (src, _port) = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            ihl = (data[0] & 0x0F) * 4
+            if len(data) >= ihl + 8 and data[ihl] == 0 and src in wanted:
+                if struct.unpack("!H", data[ihl + 4:ihl + 6])[0] == ident:
+                    alive.add(src)
+    finally:
+        sock.close()
+    return alive
+
+
+def tcp_probe(address, port, timeout=0.6):
+    """'open', 'closed' (connection refused: the host exists) or None (no answer)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        rc = sock.connect_ex((address, port))
+    except (socket.timeout, OSError):
+        return None
+    finally:
+        sock.close()
+    if rc == 0:
+        return "open"
+    if rc == errno.ECONNREFUSED:
+        return "closed"
+    return None
+
+
+def arp_table():
+    """IPv4 -> MAC of complete neighbour entries (devices that answered ARP in the local network)."""
+    result = {}
+    for line in (read_file("/proc/net/arp") or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "0x2" and parts[3] != "00:00:00:00:00:00":
+            result[parts[0]] = parts[3].lower()
+    return result
+
+
+def _reverse_dns(addresses, budget=10.0):
+    names = {}
+    if not addresses:
+        return names
+    pool = ThreadPoolExecutor(max_workers=32)
+    futures = {pool.submit(socket.gethostbyaddr, a): a for a in addresses}
+    try:
+        for fut in as_completed(futures, timeout=budget):
+            try:
+                names[futures[fut]] = fut.result()[0]
+            except (OSError, socket.herror):
+                pass
+    except FuturesTimeout:
+        log.info("reverse DNS: stopped after %.0f s", budget)
+    pool.shutdown(wait=False)
+    return names
+
+
+def network_scan(interfaces, own_addresses, wanted_subnets=None, ports=None, threads=128, budget=600):
+    """Discover devices and their open TCP ports in the given (or the host's own) networks."""
+    started = time.time()
+    ports = sorted(set(int(p) for p in (ports or SCAN_PORTS) if 0 < int(p) < 65536))
+    targets, skipped = scan_targets(interfaces, wanted_subnets, own_addresses)
+    own = set(own_addresses)
+    for net, _iface in targets:  # also works without `ip` (minimal systems)
+        local = local_address_for(net)
+        if local:
+            own.add(local)
+    addresses = []
+    for net, _iface in targets:
+        hosts = list(net.hosts()) if net.prefixlen < 31 else list(net)
+        addresses += [str(a) for a in hosts if str(a) not in own]
+    found = {}  # address -> {"found_by": set(), "ports": set()}
+
+    def mark(addr, how):
+        found.setdefault(addr, {"found_by": set(), "ports": set()})["found_by"].add(how)
+
+    # 1. discovery: ICMP (root), TCP probes, then the ARP cache the probes filled
+    for addr in icmp_sweep(addresses) or ():
+        mark(addr, "icmp")
+    pool = ThreadPoolExecutor(max_workers=threads)
+    try:
+        probes = {pool.submit(tcp_probe, a, p): (a, p) for a in addresses if a not in found for p in DISCOVERY_PORTS}
+        for fut in as_completed(probes):
+            state = fut.result()
+            addr, port = probes[fut]
+            if state:
+                mark(addr, "tcp")
+                if state == "open":
+                    found[addr]["ports"].add(port)
+        arp = arp_table()
+        for addr in addresses:
+            if addr in arp:
+                mark(addr, "arp")
+
+        # 2. port scan of the devices found
+        todo = [(a, p) for a in found for p in ports if p not in found[a]["ports"]]
+        scans = {pool.submit(tcp_probe, a, p): (a, p) for a, p in todo}
+        for fut in as_completed(scans):
+            if fut.result() == "open":
+                addr, port = scans[fut]
+                found[addr]["ports"].add(port)
+            if time.time() - started > budget:
+                log.warning("network scan: time budget of %d s exceeded, stopping", budget)
+                break
+    finally:
+        pool.shutdown(wait=False)
+
+    names = _reverse_dns(list(found))
+    hosts = []
+    for addr in sorted(found, key=lambda a: ipaddress.ip_address(a)):
+        info = found[addr]
+        hosts.append({
+            "address": addr, "mac": arp.get(addr), "hostname": names.get(addr),
+            "ports": sorted(info["ports"]), "found_by": sorted(info["found_by"]),
+        })
+    return {
+        "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(),
+        "duration_ms": int((time.time() - started) * 1000),
+        "subnets": [{"cidr": str(net), "interface": iface} for net, iface in targets],
+        "skipped": skipped,
+        "ports_scanned": len(ports),
+        "addresses_scanned": len(addresses),
+        "hosts": hosts,
+    }
+
+
+def local_address_for(network):
+    """The host's own source address towards ``network`` (UDP connect sends nothing)."""
+    target = next(iter(network.hosts()), network.network_address) if network.prefixlen < 31 else network.network_address
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect((str(target), 9))
+        address = sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    return address if ipaddress.ip_address(address) in network else None
+
+
+def own_ipv4_addresses(interfaces):
+    return [a["address"] for i in interfaces or [] for a in i.get("addresses") or [] if ":" not in a["address"]]
+
+
 # =============================================================================== transport
 
 
@@ -908,12 +1145,18 @@ class Client:
 
     def post(self, path, payload, headers):
         body = gzip.compress(json.dumps(payload).encode("utf-8"))
-        hdrs = {"Content-Type": "application/json", "Content-Encoding": "gzip",
-                "User-Agent": "lighthouse-agent/" + AGENT_VERSION}
+        hdrs = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
         hdrs.update(headers)
-        req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method="POST")
+        return self._request("POST", path, body, hdrs)
+
+    def get(self, path, headers, attempts=1):
+        return self._request("GET", path, None, dict(headers), attempts)
+
+    def _request(self, method, path, body, hdrs, attempts=3):
+        hdrs["User-Agent"] = "lighthouse-agent/" + AGENT_VERSION
+        req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method=method)
         last_exc = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
                 kwargs = {"timeout": self.timeout}
                 if self.base.startswith("https"):
@@ -928,8 +1171,31 @@ class Client:
             except (urllib.error.URLError, OSError) as exc:
                 last_exc = str(exc)
             log.warning("request to %s failed (attempt %d): %s", path, attempt + 1, last_exc)
-            time.sleep(5 * (attempt + 1))
+            if attempt + 1 < attempts:
+                time.sleep(5 * (attempt + 1))
         raise RuntimeError("server not reachable: {}".format(last_exc))
+
+
+def server_config(client, token, cache_path):
+    """Settings the admin made in the web interface (network scan …); cached for offline runs."""
+    try:
+        status, body = client.get("/api/v1/agent/config", {"Authorization": "Bearer " + token})
+        if status == 200 and isinstance(body, dict):
+            try:
+                fd = os.open(cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    json.dump(body, fh)
+            except OSError:
+                pass
+            return body
+        if status != 404:  # 404: older server without this endpoint
+            log.warning("could not load the configuration from the server (%s)", status)
+    except RuntimeError as exc:
+        log.warning("%s; using the cached configuration", exc)
+    try:
+        return json.loads(read_file(cache_path) or "{}")
+    except ValueError:
+        return {}
 
 
 def load_token(path):
@@ -991,6 +1257,9 @@ def main(argv=None):
     ap.add_argument("--no-containers", action="store_true", help="skip Docker/Podman")
     ap.add_argument("--no-update-check", action="store_true", help="skip counting pending updates")
     ap.add_argument("--reregister", action="store_true", help="discard the stored token and register again")
+    ap.add_argument("--network-scan", metavar="CIDRS",
+                    help="scan networks now (comma separated, or 'auto' for the host's own networks), "
+                         "regardless of the setting in Lighthouse; also works with --dry-run")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1017,7 +1286,30 @@ def main(argv=None):
                 log.error("%s", exc)
                 return 3
 
+    scan_cfg = {}
+    if client is not None:
+        cache = os.path.join(os.path.dirname(cfg["token_file"]) or ".", "server-config.json")
+        scan_cfg = (server_config(client, token, cache).get("network_scan") or {})
+    if args.network_scan:
+        wanted = [] if args.network_scan == "auto" else [c.strip() for c in args.network_scan.split(",") if c.strip()]
+        scan_cfg = {"enabled": True, "subnets": wanted, "ports": scan_cfg.get("ports") or []}
+
     report = build_report(cfg, scan_containers)
+    if scan_cfg.get("enabled"):
+        log.info("network scan: %s", ", ".join(scan_cfg.get("subnets") or []) or "own networks")
+        try:
+            report["network_scan"] = network_scan(
+                report.get("interfaces") or [], own_ipv4_addresses(report.get("interfaces")),
+                scan_cfg.get("subnets") or None, scan_cfg.get("ports") or None)
+            ns = report["network_scan"]
+            log.info("network scan: %d devices in %s (%d addresses, %d ports) in %d ms", len(ns["hosts"]),
+                     ", ".join(s["cidr"] for s in ns["subnets"]) or "-", ns["addresses_scanned"],
+                     ns["ports_scanned"], ns["duration_ms"])
+            for skip in ns["skipped"]:
+                log.warning("network scan: %s skipped: %s", skip["cidr"], skip["reason"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("network scan failed: %s", exc)
+            report["errors"]["network_scan"] = str(exc)[:500]
     log.info("collected %d packages, %d services, %d containers in %d ms (errors: %s)",
              len(report["packages"] or []), len(report["services"] or []),
              len(report.get("containers") or []), report["duration_ms"], ", ".join(report["errors"]) or "none")

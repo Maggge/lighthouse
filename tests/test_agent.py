@@ -203,3 +203,90 @@ def test_ports_skip_ephemeral_loopback(monkeypatch):
 
     everything = {(p["bind_address"], p["port"]) for p in agent.collect_ports(ignore_ephemeral_loopback=False)}
     assert {("127.0.0.1", 43029), ("::1", 39479)} <= everything
+
+
+# --------------------------------------------------------------------------- network scan
+
+def test_scan_targets_auto_and_explicit():
+    interfaces = [
+        {"name": "lo", "addresses": [{"address": "127.0.0.1", "prefix_len": 8, "scope": "host"}]},
+        {"name": "eth0", "addresses": [{"address": "10.10.1.21", "prefix_len": 24, "scope": "global"},
+                                       {"address": "fe80::1", "prefix_len": 64, "scope": "link"}]},
+        {"name": "eth1", "addresses": [{"address": "172.20.5.9", "prefix_len": 16, "scope": "global"}]},
+        {"name": "docker0", "addresses": [{"address": "172.17.0.1", "prefix_len": 16, "scope": "global"}]},
+        {"name": "br-0123456789ab", "addresses": [{"address": "172.18.0.1", "prefix_len": 24, "scope": "global"}]},
+        {"name": "wg0", "addresses": [{"address": "10.99.0.2", "prefix_len": 24, "scope": "global"}]},
+    ]
+    targets, skipped = agent.scan_targets(interfaces, None, [])
+    assert [(str(n), i) for n, i in targets] == [("10.10.1.0/24", "eth0")]
+    assert skipped[0]["cidr"] == "172.20.0.0/16" and "zu groß" in skipped[0]["reason"]
+
+    targets, skipped = agent.scan_targets(interfaces, ["192.168.5.17/24", "bogus", "10.0.0.0/22", "10.1.0.0/22",
+                                                        "10.2.0.0/22", "10.3.0.0/22", "10.4.0.0/22"], [])
+    assert [str(n) for n, _ in targets] == ["192.168.5.0/24", "10.0.0.0/22", "10.1.0.0/22", "10.2.0.0/22"]
+    assert {s["cidr"] for s in skipped} == {"bogus", "10.3.0.0/22", "10.4.0.0/22"}  # 4096 address limit
+
+
+def test_icmp_checksum():
+    # echo request, id 1, seq 1, no payload: well-known checksum 0xf7fd
+    assert agent._checksum(bytes([8, 0, 0, 0, 0, 1, 0, 1])) == 0xF7FD
+
+
+def test_arp_table(monkeypatch):
+    text = (
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "192.168.30.1     0x1         0x2         AA:bb:cc:dd:ee:01     *        eth0\n"
+        "192.168.30.7     0x1         0x0         00:00:00:00:00:00     *        eth0\n"
+    )
+    monkeypatch.setattr(agent, "read_file", lambda path, default=None: text if path == "/proc/net/arp" else default)
+    assert agent.arp_table() == {"192.168.30.1": "aa:bb:cc:dd:ee:01"}
+
+
+def test_network_scan_on_loopback():
+    import socket as s
+
+    # 127.0.0.2: local on Linux, but not the scanner's own source address (127.0.0.1 is skipped)
+    server = s.socket()
+    server.bind(("127.0.0.2", 0))
+    server.listen(16)
+    open_port = server.getsockname()[1]
+    closed = s.socket()
+    closed.bind(("127.0.0.2", 0))
+    closed_port = closed.getsockname()[1]
+    closed.close()
+    try:
+        result = agent.network_scan([], [], ["127.0.0.2/32"], ports=[open_port, closed_port])
+        assert agent.network_scan([], [], ["127.0.0.1/32"], ports=[open_port])["hosts"] == []  # ourselves
+    finally:
+        server.close()
+    [host] = result["hosts"]
+    # other services on this machine may listen on all addresses (e.g. a dev server on 5000)
+    assert host["address"] == "127.0.0.2" and open_port in host["ports"] and closed_port not in host["ports"]
+    assert "tcp" in host["found_by"] or "icmp" in host["found_by"]
+    assert result["subnets"] == [{"cidr": "127.0.0.2/32", "interface": None}]
+    assert result["addresses_scanned"] == 1 and result["ports_scanned"] == 2
+
+
+def test_server_config_is_cached(tmp_path):
+    class FakeClient:
+        def __init__(self, answer):
+            self.answer = answer
+
+        def get(self, path, headers, attempts=1):
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    cache = str(tmp_path / "server-config.json")
+    cfg = {"network_scan": {"enabled": True, "subnets": [], "ports": []}}
+    assert agent.server_config(FakeClient((200, cfg)), "t", cache) == cfg
+    # server unreachable: last known configuration
+    assert agent.server_config(FakeClient(RuntimeError("down")), "t", cache) == cfg
+    assert agent.server_config(FakeClient((404, "not found")), "t", str(tmp_path / "none.json")) == {}
+
+
+def test_local_address_for():
+    import ipaddress
+
+    assert agent.local_address_for(ipaddress.ip_network("127.0.0.0/24")) == "127.0.0.1"
+    assert agent.local_address_for(ipaddress.ip_network("192.0.2.0/24")) is None  # TEST-NET: not ours

@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # "negligible"). Off: these would add thousands of findings per host.
     cve_include_negligible: bool = False
 
+    # --- Network scan (optional, per host in the web interface)
+    # Devices not seen for this many days are hidden (map, lists).
+    network_stale_days: int = 7
+
     @property
     def entra_enabled(self) -> bool:
         return bool(self.entra_tenant_id and self.entra_client_id and self.entra_client_secret)

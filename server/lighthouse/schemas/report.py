@@ -109,6 +109,31 @@ class ContainerReport(Inventory):
     host: HostFacts = Field(default_factory=HostFacts)
 
 
+class DiscoveredHostIn(_In):
+    address: str = Field(max_length=64)
+    mac: str | None = Field(default=None, max_length=32)
+    hostname: str | None = Field(default=None, max_length=255)
+    ports: list[int] = Field(default_factory=list)
+    found_by: list[str] = Field(default_factory=list)  # icmp | tcp | arp
+
+
+class ScannedSubnetIn(_In):
+    cidr: str = Field(max_length=64)
+    interface: str | None = Field(default=None, max_length=64)
+
+
+class NetworkScanIn(_In):
+    """Result of the optional network scan (enabled per host in the web interface)."""
+
+    started_at: datetime | None = None
+    duration_ms: int | None = None
+    subnets: list[ScannedSubnetIn] = Field(default_factory=list)
+    skipped: list[dict[str, str]] = Field(default_factory=list)
+    ports_scanned: int | None = None
+    addresses_scanned: int | None = None
+    hosts: list[DiscoveredHostIn] = Field(default_factory=list)
+
+
 class ScanReport(Inventory):
     agent_version: str | None = None
     collected_at: datetime | None = None
@@ -116,3 +141,4 @@ class ScanReport(Inventory):
     host: HostFacts
     # None = containers were not scanned (existing containers stay as they are)
     containers: list[ContainerReport] | None = None
+    network_scan: NetworkScanIn | None = None

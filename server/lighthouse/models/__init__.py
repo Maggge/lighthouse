@@ -5,6 +5,7 @@ from .enrollment import EnrollmentHost, EnrollmentToken
 from .history import ChangeAction, ChangeEvent, EntityType, Scan
 from .host import Host, HostKind
 from .jobs import Job, JobSchedule, JobStatus, Worker
+from .netscan import DiscoveredDevice, NetworkScanConfig
 from .network import IpAddress, NetworkInterface, Port, Subnet
 from .software import CronJob, HostSetting, Package, Service
 from .user import AuthSource, Role, User, UserSession
@@ -15,6 +16,7 @@ __all__ = [
     "ChangeAction",
     "ChangeEvent",
     "Cve",
+    "DiscoveredDevice",
     "CronJob",
     "EnrollmentHost",
     "EnrollmentToken",
@@ -28,6 +30,7 @@ __all__ = [
     "JobSchedule",
     "JobStatus",
     "NetworkInterface",
+    "NetworkScanConfig",
     "Package",
     "Port",
     "Role",

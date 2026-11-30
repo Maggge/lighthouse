@@ -540,3 +540,33 @@ details ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction:
 .host-vuln-chip { display: inline-flex; align-items: center; gap: 4px; color: var(--fg); font-size: 13px; }
 .host-vuln-chip:hover { text-decoration: none; opacity: .85; }
 td.desc { min-width: 220px; max-width: 420px; }
+
+/* ---------------------------------------------------------------- network scan */
+:root { --map-unknown: #d97706; }
+@media (prefers-color-scheme: dark) { :root { --map-unknown: #fbbf24; } }
+.hud-unknown { color: var(--map-unknown); }
+.hud-unknown b { color: var(--map-unknown); }
+.shape.device {
+  width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed var(--map-unknown);
+  color: var(--map-unknown); font-size: 9px; font-weight: 700; display: inline-grid; place-items: center; line-height: 1;
+}
+.port-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.port-chip {
+  display: inline-flex; gap: 6px; align-items: baseline; padding: 2px 9px; border-radius: 999px; font-size: 12.5px;
+  background: color-mix(in srgb, var(--surface-2) 75%, transparent); border: 1px solid var(--border);
+}
+.port-chip b { font-family: var(--mono); font-weight: 600; }
+.port-chip span { color: var(--muted); }
+.device-form { display: flex; flex-direction: column; gap: 8px; }
+.scan-settings .form-grid { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.scan-settings textarea { width: 100%; min-height: 70px; font: 13px var(--mono); padding: 8px; border-radius: 6px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg); resize: vertical; }
+.switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 600; }
+.switch input { appearance: none; width: 38px; height: 22px; border-radius: 999px; background: var(--border-strong);
+  position: relative; transition: background .15s; cursor: pointer; margin: 0; }
+.switch input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; transition: transform .15s; }
+.switch input:checked { background: var(--accent); }
+.switch input:checked::after { transform: translateX(16px); }
+.switch input:disabled { opacity: .6; cursor: default; }
+.scan-result { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; }

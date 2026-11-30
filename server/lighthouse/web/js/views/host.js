@@ -2,6 +2,7 @@
 
 import { api, isAdmin, send } from "../api.js";
 import { go, href, route } from "../router.js";
+import NetworkScanCard from "./network-scan-card.js";
 import {
   ago, fmtDate, fmtNumber, hostTitle, KevBadge, KindBadge, OsBadge, Pager, SEVERITY_ORDER, SeverityBadge, severityLabel,
   stateClass,
@@ -224,7 +225,7 @@ const InventoryTab = {
 };
 
 export default {
-  components: { OsBadge, KindBadge, InventoryTab, SeverityBadge },
+  components: { OsBadge, KindBadge, InventoryTab, SeverityBadge, NetworkScanCard },
   template: `
     <div class="page">
       <div v-if="error" class="error">{{ error }}</div>
@@ -297,6 +298,8 @@ export default {
             </dl>
           </div>
         </div>
+
+        <NetworkScanCard v-if="host.kind === 'host'" :host-id="host.id" />
 
         <div class="card card-body" style="margin-bottom:16px" v-if="host.containers && host.containers.length">
           <h3>Container ({{ activeContainers.length }} aktiv<span v-if="host.containers.length > activeContainers.length">, {{ host.containers.length - activeContainers.length }} entfernt</span>)</h3>

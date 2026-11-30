@@ -437,6 +437,10 @@ def ingest_report(session: Session, host: Host, report: ScanReport) -> tuple[Sca
     host.last_scan_id = scan.id
     host.is_active = True
     scan.change_count = ctx.change_count
+    if report.network_scan is not None:
+        from .netscan import store_network_scan
+
+        store_network_scan(session, host, report.network_scan, ctx.now)
     session.flush()
     _enqueue_cve_matching(session, host)
     return scan, ctx.summary()

@@ -44,6 +44,7 @@ def node_map(
     session: SessionDep,
     containers: bool = Query(True, description="include containers"),
     ipv6: bool = Query(False, description="include IPv6 subnets"),
+    devices: bool = Query(True, description="include unknown devices found by network scans"),
 ):
     """Hosts, containers and subnets as a graph for the node map.
 
@@ -95,6 +96,9 @@ def node_map(
         })
         edge["addresses"].append(address)
 
+    if devices:
+        _add_devices(session, hosts, local_subnets, subnet_nodes, nodes, edges, ipv6)
+
     # containers without any network (host network, stopped) hang directly on their host
     connected = {src for src, _ in edges}
     for h in hosts.values():
@@ -105,6 +109,41 @@ def node_map(
             }
 
     return {"nodes": nodes + list(subnet_nodes.values()), "edges": list(edges.values())}
+
+
+def _add_devices(session, hosts, local_subnets, subnet_nodes, nodes, edges, ipv6) -> None:
+    """Unknown devices from network scans ("?" nodes), attached to their subnet."""
+    from .devices import device_rows
+
+    subnets: dict[int, Subnet] = {}
+    for dev in device_rows(session, unknown_only=True, include_ignored=False, include_stale=False):
+        sub = subnets.get(dev.subnet_id) or session.get(Subnet, dev.subnet_id)
+        subnets[dev.subnet_id] = sub
+        if sub is None or (sub.family == 6 and not ipv6):
+            continue
+        owner = None
+        if dev.subnet_id in local_subnets:  # e.g. a scanned Docker network: per host
+            seen_by = hosts.get(dev.seen_by_host_id)
+            owner = (seen_by.parent_id or seen_by.id) if seen_by else dev.seen_by_host_id
+        node_id = f"s{sub.id}@h{owner}" if owner else f"s{sub.id}"
+        if node_id not in subnet_nodes:  # scanned network without inventoried hosts
+            subnet_nodes[node_id] = {
+                "id": node_id, "type": "subnet", "subnet_id": sub.id, "label": sub.cidr, "name": sub.name,
+                "family": sub.family, "vlan": sub.vlan, "local": owner is not None,
+                "owner": f"h{owner}" if owner else None,
+            }
+        short_name = dev.hostname.split(".")[0] if dev.hostname else None
+        nodes.append({
+            "id": f"d{dev.id}", "type": "device", "device_id": dev.id,
+            "label": dev.label or short_name or dev.address, "named": bool(dev.label),
+            "address": dev.address, "hostname": dev.hostname, "mac": dev.mac, "ports": dev.ports,
+            "first_seen": dev.first_seen, "last_seen": dev.last_seen, "seen_by": dev.seen_by,
+            "seen_by_host_id": dev.seen_by_host_id,
+        })
+        edges[(f"d{dev.id}", node_id)] = {
+            "id": f"ed{dev.id}", "source": f"d{dev.id}", "target": node_id, "type": "device",
+            "addresses": [dev.address],
+        }
 
 
 def _group(rows, key, value) -> dict:
@@ -193,6 +232,10 @@ def search(session: SessionDep, q: str = Query(..., min_length=1), limit: int = 
             .limit(limit)
         ).all()
 
+    from .devices import device_rows
+
+    device_hits = device_rows(session, unknown_only=True, include_ignored=False, include_stale=True, q=q)[:limit]
+
     def where(h: Host) -> dict:
         return {"host_id": h.id, "kind": h.kind, "hostname": h.hostname, "container_name": h.container_name}
 
@@ -210,6 +253,7 @@ def search(session: SessionDep, q: str = Query(..., min_length=1), limit: int = 
         "services": [{"name": n, "hosts": nh, "active": na or 0} for n, nh, na in svc_rows],
         "addresses": [{**where(h), "address": a.address, "prefix_len": a.prefix_len, "interface": a.interface_name}
                       for a, h in addr_rows],
+        "devices": [d.model_dump(mode="json") for d in device_hits],
         "ports": [{**where(h), "protocol": p.protocol, "bind_address": p.bind_address, "port": p.port,
                    "process_name": p.process_name, "published_port": p.published_port} for p, h in port_rows],
     }

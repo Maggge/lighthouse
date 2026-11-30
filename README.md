@@ -36,6 +36,7 @@ Konfiguration über Umgebungsvariablen oder `.env`:
 | `LIGHTHOUSE_ENTRA_*`, `LIGHTHOUSE_PUBLIC_URL` | Microsoft-Entra-Anmeldung, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung) |
 | `LIGHTHOUSE_CVE_SYNC_HOURS` | Abstand der CVE-Aktualisierung in Stunden (6), `0` = nur manuell |
 | `LIGHTHOUSE_CVE_INCLUDE_NEGLIGIBLE` | Auch CVEs, die die Distribution als irrelevant einstuft (Debian „unimportant“); Standard aus |
+| `LIGHTHOUSE_NETWORK_STALE_DAYS` | Geräte aus dem Netzwerkscan, die so viele Tage nicht gefunden wurden, werden ausgeblendet (7) |
 | `LIGHTHOUSE_OSV_URL`, `LIGHTHOUSE_CVE_TMP_DIR` | OSV-Spiegel statt osv-vulnerabilities.storage.googleapis.com; Verzeichnis für Downloads (Ubuntu ~1 GB) |
 
 **MariaDB:** Die Datenbank leer anlegen (`CREATE DATABASE lighthouse`), dann `alembic upgrade head`.
@@ -51,7 +52,8 @@ Kleinschreibung, wie in SQLite.
 `http://localhost:8000/` (leitet auf `/ui/` weiter). Anmeldung mit Benutzername und Passwort oder über
 Microsoft, siehe [Benutzer und Anmeldung](#benutzer-und-anmeldung).
 
-- **Nodemap:** Subnetze, Hosts und Container als Graph. Ein Klick auf einen Knoten zeigt Details,
+- **Nodemap:** Subnetze, Hosts und Container als Graph, dazu unbekannte Geräte aus dem Netzwerkscan
+  als „?“ mit IP und offenen Ports. Ein Klick auf einen Knoten zeigt Details,
   ein Doppelklick öffnet die Host-Seite. Docker-, Podman- und libvirt-Netze (`docker0`, `br-…`,
   `podman…`, `virbr…`) haben auf jedem Host dieselben Adressen und werden deshalb pro Host als lokales
   Netz (gestrichelt) gezeichnet, statt alle Docker-Hosts miteinander zu verbinden.
@@ -129,6 +131,41 @@ Ein Entra-Login übernimmt nie ein lokales Passwort-Konto mit demselben Namen.
 
 Technik: OpenID Connect (Authorization Code Flow mit PKCE und Client-Secret). Das ID-Token wird gegen
 die Signaturschlüssel des Tenants geprüft, außerdem Aussteller, Audience, Ablauf und Nonce.
+
+## Netzwerkscan
+
+Optional findet der Agent auch Geräte **ohne** Agent: Drucker, Switches, IoT-Geräte, vergessene Server.
+Eingeschaltet wird er pro Host im Webinterface (Host-Seite → *Netzwerkscan*, nur Admins). Der Agent holt
+sich die Einstellung bei jedem Lauf vom Server, also ab dem nächsten täglichen Lauf oder sofort mit
+`systemctl start lighthouse-agent`.
+
+**Ablauf:**
+1. **Netze:** Standard sind die eigenen IPv4-Netze des Hosts. Docker-, Podman-, libvirt- und VPN-Netze
+   werden nie automatisch gescannt. Alternativ trägt man eigene Netze ein.
+2. **Grenzen:** höchstens /22 (1024 Adressen) pro Netz und 4096 Adressen insgesamt. Größere Netze bitte in
+   Teilnetzen angeben.
+3. **Geräte finden:** per ICMP-Ping (als root, über einen Raw-Socket), TCP-Verbindungsversuche (auch ein
+   „Verbindung abgelehnt“ verrät ein Gerät) und die ARP-Tabelle des Kernels. Daher kommt auch die MAC-Adresse.
+4. **Ports prüfen:** Gefundene Geräte werden auf rund 70 häufige TCP-Ports geprüft (SSH, HTTP(S), SMB, RDP,
+   Datenbanken, Drucker, MQTT, Kubernetes …), alternativ auf eine eigene Liste. Dazu kommt der DNS-Name per
+   Reverse-Lookup.
+5. **Dauer:** Ein /24 dauert typischerweise 5–30 Sekunden.
+
+**Auswertung:**
+- **Unbekannt:** ist ein Gerät, dessen IP keinem inventarisierten Host oder Container gehört. Auf der
+  Nodemap hängt es als „?“ an seinem Subnetz, mit Name, IP und offenen Ports.
+- **Detail-Panel:** zeigt MAC-Adresse, DNS-Namen, Zeitpunkte und den Host, der das Gerät gefunden hat.
+  Bekannte Geräte lassen sich dort benennen (Monitor-Symbol statt „?“) oder ausblenden.
+- **Agent nachinstalliert:** Bekommt ein Gerät später einen Agent, verschwindet das Fragezeichen von selbst.
+- **Veraltete Geräte:** Geräte, die länger als `LIGHTHOUSE_NETWORK_STALE_DAYS` (7) nicht mehr gefunden
+  wurden, werden ausgeblendet.
+
+Ohne Server testen, auch ohne aktivierten Scan:
+`python3 agent/lighthouse_agent.py --dry-run -c /dev/null --network-scan 192.168.1.0/24`
+(oder `--network-scan auto`).
+
+Hinweis: Ein Portscan kann Intrusion-Detection-Systeme auslösen. Vorher mit den Netzverantwortlichen
+abstimmen.
 
 ## Worker
 
@@ -278,6 +315,8 @@ neuen Zufallsport, das würde die Historie mit `added`/`removed` füllen. Abscha
 | `vuln_finding` | Aktueller Stand: Host + CVE + Paket, installierte und behebende Version |
 | `feed_state` | Stand der Datenquellen (letzte Aktualisierung, geladene Releases, Fehler) |
 | `job`, `job_schedule`, `worker` | Job-Queue, wiederkehrende Jobs, aktive Worker |
+| `network_scan_config` | Netzwerkscan pro Host: aktiv, Netze, Ports, Ergebnis des letzten Laufs |
+| `discovered_device` | Gefundene Geräte pro Subnetz: IP, MAC, DNS-Name, offene Ports, Name/ausgeblendet |
 
 ### Historie
 
@@ -328,6 +367,9 @@ Cookie brauchen zusätzlich den Header `X-Requested-With: lighthouse` (CSRF-Schu
 | `GET /api/v1/hosts/{id}/vulns` | Treffer eines Hosts |
 | `GET /api/v1/vulns-feeds`, `POST /api/v1/vulns-feeds/sync` | Datenquellen und Worker; Aktualisierung starten (Admin) |
 | `GET /api/v1/jobs`, `/jobs/status`, `POST /api/v1/jobs/{id}/retry` | Job-Queue (Admin) |
+| `GET`/`PUT /api/v1/hosts/{id}/network-scan` | Netzwerkscan eines Hosts: Einstellungen (PUT: Admin) und letztes Ergebnis |
+| `GET /api/v1/devices?unknown_only=true`, `PATCH`/`DELETE /api/v1/devices/{id}` | Gefundene Geräte; benennen/ausblenden (Admin) |
+| `GET /api/v1/agent/config` | Einstellungen für den Agent (Host-Token) |
 
 ### Versionsbereiche
 

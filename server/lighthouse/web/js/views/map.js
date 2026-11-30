@@ -1,16 +1,40 @@
 // Node map: subnets, hosts and containers as a graph (Cytoscape.js).
 
 import cytoscape from "cytoscape";
-import { api, isAdmin } from "../api.js";
+import { api, isAdmin, send } from "../api.js";
 import { Icon, iconUri } from "../icons.js";
 import { href } from "../router.js";
-import { ago, OsBadge, osColor, plural, stateClass } from "../util.js";
+import { ago, fmtDate, OsBadge, osColor, plural, stateClass } from "../util.js";
 
 const SETTINGS_KEY = "lighthouse.map";
 // legend starts collapsed on phones, where it would cover a good part of the map
-const DEFAULTS = { containers: true, ipv6: false, layout: "cose", legend: window.innerWidth > 700 };
+const DEFAULTS = { containers: true, ipv6: false, devices: true, layout: "cose", legend: window.innerWidth > 700 };
 const LAYOUTS = { cose: "Kräfte", concentric: "Ringe", breadthfirst: "Baum" };
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+// well-known TCP ports, for the device panel
+const PORT_NAMES = {
+  21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP", 81: "HTTP", 88: "Kerberos", 110: "POP3",
+  111: "RPC", 135: "MS-RPC", 139: "NetBIOS", 143: "IMAP", 389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS",
+  515: "LPD", 548: "AFP", 554: "RTSP", 587: "SMTP", 631: "IPP", 636: "LDAPS", 873: "rsync", 993: "IMAPS",
+  995: "POP3S", 1080: "SOCKS", 1433: "MSSQL", 1521: "Oracle", 1723: "PPTP", 1883: "MQTT", 2049: "NFS",
+  2375: "Docker", 2376: "Docker TLS", 3000: "HTTP", 3128: "Proxy", 3306: "MySQL", 3389: "RDP", 5000: "HTTP",
+  5001: "HTTPS", 5060: "SIP", 5432: "PostgreSQL", 5601: "Kibana", 5672: "AMQP", 5900: "VNC", 5985: "WinRM",
+  5986: "WinRM", 6379: "Redis", 6443: "Kubernetes", 8000: "HTTP", 8006: "Proxmox", 8080: "HTTP", 8081: "HTTP",
+  8086: "InfluxDB", 8123: "Home Assistant", 8443: "HTTPS", 8883: "MQTT TLS", 8888: "HTTP", 9000: "HTTP",
+  9090: "Prometheus", 9100: "Drucker/JetDirect", 9200: "Elasticsearch", 9443: "HTTPS", 10000: "Webmin",
+  10250: "Kubelet", 11211: "Memcached", 15672: "RabbitMQ", 27017: "MongoDB", 32400: "Plex", 62078: "iOS",
+};
+
+// "?" node label: name (if any), IP and open ports, e.g. "printer\n10.0.0.5\n80 · 9100"
+function deviceLabels(d) {
+  const custom = d.named ? (d.custom ?? d.label) : null;
+  const name = custom || (d.hostname ? d.hostname.split(".")[0] : null);
+  const ports = (d.ports || []).slice(0, 5).join(" · ") + ((d.ports || []).length > 5 ? " …" : "");
+  return {
+    title: custom || d.hostname || d.address,
+    label: [name, d.address, ports].filter(Boolean).join("\n"),
+  };
+}
 
 function loadSettings() {
   try {
@@ -29,6 +53,7 @@ function graphStyle() {
     fg: cssVar("--fg"), muted: cssVar("--muted"), accent: cssVar("--accent"), surface: cssVar("--surface"),
     border: cssVar("--border"), edge: cssVar("--map-edge"), subnet: cssVar("--map-subnet"),
     subnetBorder: cssVar("--map-subnet-border"), mono: cssVar("--mono"), sans: cssVar("--sans"),
+    unknown: cssVar("--map-unknown"),
   };
   // label "chips" below the nodes
   const chip = {
@@ -99,6 +124,33 @@ function graphStyle() {
       style: { "border-style": "dashed", opacity: 0.6 },
     },
     {
+      // device found by a network scan, without agent: "?"
+      selector: "node[type='device']",
+      style: {
+        shape: "ellipse",
+        width: 32,
+        height: 32,
+        "border-width": 1.5,
+        "border-style": "dashed",
+        "border-color": v.unknown,
+        "background-image": () => iconUri("question", v.unknown),
+        "background-width": 20,
+        "background-height": 20,
+        "font-family": v.mono,
+        "font-size": 10,
+        "text-margin-y": 5,
+        "text-wrap": "wrap",
+        "text-max-width": 150,
+      },
+    },
+    {
+      selector: "node[type='device'][?named]",
+      style: {
+        "border-style": "solid", "border-color": v.muted, "font-family": v.sans,
+        "background-image": () => iconUri("device", v.muted), "background-width": 16, "background-height": 16,
+      },
+    },
+    {
       selector: "node[type='subnet']",
       style: {
         shape: "round-rectangle",
@@ -140,6 +192,7 @@ function graphStyle() {
       },
     },
     { selector: "edge[type='container']", style: { "line-style": "dashed", "line-dash-pattern": [3, 4] } },
+    { selector: "edge[type='device']", style: { "line-style": "dotted", width: 1.3 } },
     {
       selector: "edge.show-label",
       style: {
@@ -211,8 +264,8 @@ function layoutOptions(name, cy, animate) {
     ...(anim.animate ? { ...anim, animate: "end" } : anim),
     randomize: true,
     nodeDimensionsIncludeLabels: true,
-    nodeRepulsion: (n) => (n.data("type") === "subnet" ? 18000 : n.data("type") === "host" ? 11000 : 3500),
-    idealEdgeLength: (e) => (e.data("type") === "container" ? 40 : e.target().data("local") ? 55 : 115),
+    nodeRepulsion: (n) => ({ subnet: 18000, host: 11000 })[n.data("type")] || 3500,
+    idealEdgeLength: (e) => ({ container: 40, device: 70 })[e.data("type")] || (e.target().data("local") ? 55 : 115),
     edgeElasticity: (e) => (e.target().data("local") ? 200 : 100),
     gravity: 0.3,
     numIter: 2500,
@@ -237,6 +290,10 @@ export default {
           <button class="chip-toggle" :aria-pressed="settings.containers" @click="toggle('containers')">
             <Icon name="container" :size="14" /> Container
           </button>
+          <button class="chip-toggle" :aria-pressed="settings.devices" @click="toggle('devices')"
+                  title="Geräte ohne Agent aus dem Netzwerkscan">
+            <Icon name="question" :size="14" /> Unbekannte
+          </button>
           <button class="chip-toggle" :aria-pressed="settings.ipv6" @click="toggle('ipv6')">IPv6</button>
           <span class="hud-sep"></span>
           <div class="seg seg-sm" role="radiogroup" aria-label="Layout">
@@ -248,6 +305,7 @@ export default {
           <span><b>{{ nodeCount.host }}</b> {{ nodeCount.host === 1 ? 'Host' : 'Hosts' }}</span>
           <span><b>{{ nodeCount.container }}</b> Container</span>
           <span><b>{{ nodeCount.subnet }}</b> {{ nodeCount.subnet === 1 ? 'Netz' : 'Netze' }}</span>
+          <span v-if="nodeCount.device" class="hud-unknown"><b>{{ nodeCount.device }}</b> unbekannt</span>
           <span v-if="filter.trim()" class="hud-match">{{ matchCount }} Treffer</span>
         </div>
       </div>
@@ -280,6 +338,7 @@ export default {
             <span><span class="shape container"></span>Container</span>
             <span><span class="shape subnet"></span>Subnetz</span>
             <span><span class="shape subnet local"></span>Lokales Netz</span>
+            <span v-if="nodeCount.device"><span class="shape device">?</span>Unbekanntes Gerät</span>
           </div>
           <div class="legend-os">
             <button v-for="o in legend" :key="o.id" class="os-chip" :class="{active: filter.trim().toLowerCase() === o.id}"
@@ -295,7 +354,7 @@ export default {
           <button class="ghost close" @click="clearSelection" aria-label="Schließen"><Icon name="close" /></button>
           <div class="panel-head">
             <span class="panel-avatar" :style="{'--c': selected.type === 'subnet' ? 'var(--muted)' : selected.color}">
-              <Icon :name="selected.type === 'subnet' ? 'network' : selected.type === 'container' ? 'container' : 'server'" :size="20" />
+              <Icon :name="panelIcon" :size="20" />
             </span>
             <div style="min-width:0">
               <div class="panel-kind">{{ kindLabel }}</div>
@@ -314,11 +373,48 @@ export default {
             <ul class="member-list">
               <li v-for="n in neighbors" :key="n.id">
                 <span class="dot" :style="{background: n.node.color}"></span>
-                <a :href="hostHref(n.node.host_id)">{{ n.node.label }}</a>
+                <a v-if="n.node.host_id" :href="hostHref(n.node.host_id)">{{ n.node.label }}</a>
+                <a v-else href="#" @click.prevent="selectById(n.node.id)">{{ n.node.label }}</a>
                 <span v-if="n.node.type === 'container'" class="badge">Container</span>
+                <span v-if="n.node.type === 'device'" class="badge warn">{{ n.node.named ? 'ohne Agent' : 'unbekannt' }}</span>
                 <span class="mono muted addr">{{ n.addresses }}</span>
               </li>
             </ul>
+          </template>
+
+          <template v-else-if="selected.type === 'device'">
+            <div class="panel-stats">
+              <div><b>{{ selected.ports.length }}</b><span>offene Ports</span></div>
+              <div><b>{{ ago(selected.last_seen) }}</b><span>zuletzt gesehen</span></div>
+            </div>
+            <dl class="kv">
+              <dt>IP-Adresse</dt><dd class="mono">{{ selected.address }}</dd>
+              <dt>MAC</dt><dd class="mono">{{ selected.mac || '–' }}</dd>
+              <dt>DNS-Name</dt><dd class="mono">{{ selected.hostname || '–' }}</dd>
+              <dt>Netz</dt><dd class="mono">{{ neighbors[0] ? neighbors[0].node.label : '–' }}</dd>
+              <dt>Erstmals gesehen</dt><dd>{{ fmtDate(selected.first_seen) }}</dd>
+              <dt>Gefunden von</dt><dd><a v-if="selected.seen_by_host_id" :href="hostHref(selected.seen_by_host_id)">{{ selected.seen_by || '–' }}</a><span v-else>–</span></dd>
+            </dl>
+            <div v-if="selected.ports.length">
+              <div class="panel-section">Offene TCP-Ports</div>
+              <div class="port-chips">
+                <span v-for="p in selected.ports" :key="p" class="port-chip"><b>{{ p }}</b><span v-if="portName(p)">{{ portName(p) }}</span></span>
+              </div>
+            </div>
+            <p v-else class="muted small" style="margin:0">Keine offenen Ports aus der Scan-Liste; das Gerät antwortet nur auf Ping oder ARP.</p>
+            <form v-if="admin" class="device-form" @submit.prevent="saveDevice">
+              <div class="panel-section">Bekanntes Gerät?</div>
+              <div class="input-with-button">
+                <input type="text" v-model="deviceLabel" placeholder="Name, z. B. Drucker 2. OG" maxlength="255">
+                <button type="submit" :disabled="deviceBusy">Benennen</button>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="ghost" @click="hideDevice" :disabled="deviceBusy">Auf der Karte ausblenden</button>
+              </div>
+              <div v-if="deviceError" class="error" style="margin:0">{{ deviceError }}</div>
+            </form>
+            <p class="muted small" style="margin:0">Ein Server? Mit dem Agent (<a href="#/hosts">Hosts → Host hinzufügen</a>)
+              erscheint er mit vollem Inventar statt als Fragezeichen.</p>
           </template>
 
           <template v-else>
@@ -368,19 +464,29 @@ export default {
       selected: null,
       detail: null,
       neighbors: [],
-      nodeCount: { host: 0, container: 0, subnet: 0 },
+      nodeCount: { host: 0, container: 0, subnet: 0, device: 0 },
       legend: [],
+      deviceLabel: "",
+      deviceBusy: false,
+      deviceError: null,
     };
   },
   computed: {
     admin() { return isAdmin(); },
+    panelIcon() {
+      const s = this.selected;
+      if (s.type === "device") return s.named ? "device" : "question";
+      return { subnet: "network", container: "container" }[s.type] || "server";
+    },
     kindLabel() {
       const s = this.selected;
+      if (s.type === "device") return s.named ? "Gerät ohne Agent" : "Unbekanntes Gerät";
       if (s.type === "subnet") return s.local ? "Lokales Netz" : "Subnetz";
       return s.type === "container" ? "Container" : "Host";
     },
     panelTitle() {
       const s = this.selected;
+      if (s.type === "device") return s.title;
       return s.type === "host" ? (s.hostname || s.label) : s.label;
     },
     ownerLabel() {
@@ -441,8 +547,47 @@ export default {
   },
   methods: {
     ago,
+    fmtDate,
     stateClass,
     hostHref(id) { return href(`/hosts/${id}`); },
+    portName(p) { return PORT_NAMES[p] || ""; },
+    selectById(id) {
+      const node = this.cy.getElementById(id);
+      if (node.length) {
+        this.cy.elements().unselect();
+        node.select();
+        this.select(node);
+      }
+    },
+    async saveDevice() {
+      const node = this.cy.getElementById(this.selected.id);
+      this.deviceBusy = true;
+      this.deviceError = null;
+      try {
+        const dev = await send("PATCH", `/devices/${this.selected.device_id}`, { label: this.deviceLabel });
+        node.data({ ...deviceLabels({ ...node.data(), label: dev.label, named: !!dev.label, custom: dev.label }), named: !!dev.label });
+        this.selected = { ...node.data() };
+      } catch (e) {
+        this.deviceError = e.message;
+      } finally {
+        this.deviceBusy = false;
+      }
+    },
+    async hideDevice() {
+      this.deviceBusy = true;
+      this.deviceError = null;
+      try {
+        await send("PATCH", `/devices/${this.selected.device_id}`, { ignored: true });
+        const node = this.cy.getElementById(this.selected.id);
+        this.clearSelection();
+        node.remove();
+        this.nodeCount = { ...this.nodeCount, device: Math.max(0, this.nodeCount.device - 1) };
+      } catch (e) {
+        this.deviceError = e.message;
+      } finally {
+        this.deviceBusy = false;
+      }
+    },
     saveSettings() {
       try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch { /* ignore */ }
     },
@@ -461,7 +606,9 @@ export default {
       this.error = null;
       this.clearSelection();
       try {
-        const graph = await api("/map", { containers: this.settings.containers, ipv6: this.settings.ipv6 });
+        const graph = await api("/map", {
+          containers: this.settings.containers, ipv6: this.settings.ipv6, devices: this.settings.devices,
+        });
         this.render(graph);
       } catch (e) {
         this.error = `Karte konnte nicht geladen werden: ${e.message}`;
@@ -474,17 +621,20 @@ export default {
       const os = new Map();
       const nodes = graph.nodes.map((n) => {
         counts[n.type] = (counts[n.type] || 0) + 1;
-        if (n.type !== "subnet") {
+        if (n.type !== "subnet" && n.type !== "device") {
           const key = n.os_id || "unbekannt";
           os.set(key, (os.get(key) || 0) + 1);
         }
-        const search = [n.label, n.hostname, n.os_pretty_name, n.os_id, n.image, n.name]
+        const search = [n.label, n.hostname, n.os_pretty_name, n.os_id, n.image, n.name, n.address, n.mac,
+          n.type === "device" ? "unbekannt ?" : null]
           .filter(Boolean).join(" ").toLowerCase();
+        const device = n.type === "device" ? deviceLabels(n) : {};
         return {
           group: "nodes",
           data: {
             ...n,
-            color: n.type === "subnet" ? cssVar("--muted") : osColor(n.os_id),
+            ...device,
+            color: n.type === "subnet" ? cssVar("--muted") : n.type === "device" ? cssVar("--map-unknown") : osColor(n.os_id),
             // room for the network icon on the left
             w: n.type === "subnet" ? Math.max(96, n.label.length * 7 + 46) : 30,
             search,
@@ -587,6 +737,8 @@ export default {
       });
       this.startFlow();
       this.selected = node.data();
+      this.deviceLabel = node.data("named") ? node.data("label") : "";
+      this.deviceError = null;
       this.neighbors = node.connectedEdges().map((e) => {
         const other = e.source().id() === node.id() ? e.target() : e.source();
         return { id: e.id(), node: other.data(), addresses: e.data("label") };

@@ -1,5 +1,6 @@
 """Endpoints used by the scan agent."""
 
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
@@ -7,7 +8,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlmodel import select
 
-from ..models import EnrollmentHost, EnrollmentToken, Host, HostKind, utcnow
+from ..models import EnrollmentHost, EnrollmentToken, Host, HostKind, NetworkScanConfig, utcnow
 from ..schemas.report import ScanReport
 from ..security import AgentHostDep, EnrollmentDep, SessionDep, find_install_token, hash_token, new_token
 from ..services import installer
@@ -123,3 +124,16 @@ def install_script(request: Request) -> PlainTextResponse:
 def agent_source() -> PlainTextResponse:
     """The agent itself (public, no secrets inside)."""
     return PlainTextResponse(installer.agent_file("lighthouse_agent.py"), media_type="text/x-python")
+
+
+@router.get("/config")
+def agent_config(host: AgentHostDep, session: SessionDep) -> dict:
+    """Settings for the agent made in the web interface (fetched at the start of every run)."""
+    cfg = session.get(NetworkScanConfig, host.id)
+    return {
+        "network_scan": {
+            "enabled": bool(cfg and cfg.enabled),
+            "subnets": json.loads(cfg.subnets) if cfg else [],
+            "ports": json.loads(cfg.ports) if cfg else [],
+        },
+    }

@@ -31,6 +31,16 @@ export default {
             </a></li>
           </ul>
         </section>
+        <section class="card" v-if="(result.devices || []).length">
+          <div class="section-head"><h2>Unbekannte Geräte</h2><span class="badge">{{ result.devices.length }}</span></div>
+          <ul class="result-list">
+            <li v-for="d in result.devices" :key="d.id"><a href="#/map">
+              <span class="grow"><strong class="mono">{{ d.address }}</strong>
+                <span class="muted small"> {{ d.label || d.hostname || '' }}</span></span>
+              <span class="muted small nowrap">{{ d.ports.length ? 'Ports ' + d.ports.slice(0, 5).join(', ') : 'keine offenen Ports' }}</span>
+            </a></li>
+          </ul>
+        </section>
         <section class="card" v-if="result.hosts.length">
           <div class="section-head"><h2>Hosts</h2><span class="badge">{{ result.hosts.length }}</span></div>
           <ul class="result-list">
@@ -114,7 +124,7 @@ export default {
     q() { return route.query.q || ""; },
     total() {
       const r = this.result;
-      return r ? ["cves", "hosts", "containers", "os", "packages", "services", "addresses", "ports"].reduce((n, k) => n + (r[k] || []).length, 0) : 0;
+      return r ? ["cves", "devices", "hosts", "containers", "os", "packages", "services", "addresses", "ports"].reduce((n, k) => n + (r[k] || []).length, 0) : 0;
     },
     totalText() { return `${fmtNumber(this.total)} Treffer`; },
   },
