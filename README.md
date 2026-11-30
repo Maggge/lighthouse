@@ -363,6 +363,22 @@ curl -fsSL https://lighthouse.example.org/api/v1/agent/install.sh | sudo sh -s -
 - `LIGHTHOUSE_PUBLIC_URL` setzen, wenn der Server hinter einem Reverse-Proxy läuft. Sonst steht im Befehl
   die Adresse, unter der der Browser den Server aufruft.
 
+**Automatische Aktualisierung:** Ab Agent 0.5.0 aktualisiert sich der Agent selbst.
+- **Ablauf:** Bei jedem Poll (alle 5 Minuten) und jedem Scan meldet der Server Version und
+  SHA-256-Prüfsumme des Agents, den er ausliefert. Ist sie neuer, lädt der Agent
+  `/api/v1/agent/lighthouse_agent.py`, ersetzt sich und startet mit denselben Argumenten neu. Ein
+  angeforderter Scan läuft dann schon mit der neuen Version.
+- **Prüfungen:** Ersetzt wird nur, wenn Prüfsumme und Versionsnummer der Datei stimmen und der Code mit
+  dem Python des Hosts kompiliert (Schutz vor Syntax, die ein altes Python nicht kennt). Geht etwas
+  schief, läuft die bisherige Version weiter, und dieselbe Version wird 6 Stunden lang nicht erneut
+  versucht (`/var/lib/lighthouse/agent-update.failed`).
+- **Nur die Agent-Datei:** Ältere Versionen werden nie eingespielt. Systemd-Units und Config ändern sich
+  nur durch erneutes Ausführen des Installers.
+- **Abschalten:** Zentral mit `LIGHTHOUSE_AGENT_AUTO_UPDATE=false`, pro Host mit `auto_update = false`
+  in `agent.conf`.
+- **Ältere Agents:** Agents bis 0.4.0 können sich noch nicht selbst aktualisieren. Sie brauchen einmal
+  den Installationsbefehl.
+
 Sofort scannen und Log ansehen:
 
 ```bash

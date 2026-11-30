@@ -4,10 +4,11 @@ import json
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlmodel import select
 
+from ..config import get_settings
 from ..models import EnrollmentHost, EnrollmentToken, Host, HostKind, NetworkScanConfig, utcnow
 from ..schemas.report import ScanReport
 from ..security import AgentHostDep, EnrollmentDep, SessionDep, find_install_token, hash_token, new_token
@@ -121,9 +122,13 @@ def install_script(request: Request) -> PlainTextResponse:
 
 
 @router.get("/lighthouse_agent.py", response_class=PlainTextResponse)
-def agent_source() -> PlainTextResponse:
-    """The agent itself (public, no secrets inside)."""
-    return PlainTextResponse(installer.agent_file("lighthouse_agent.py"), media_type="text/x-python")
+def agent_source() -> Response:
+    """The agent itself (public, no secrets inside). Exactly the bytes of the published checksum."""
+    return Response(installer.agent_bytes(), media_type="text/x-python; charset=utf-8")
+
+
+def _agent_release() -> dict | None:
+    return installer.agent_release() if get_settings().agent_auto_update else None
 
 
 @router.get("/config")
@@ -131,6 +136,7 @@ def agent_config(host: AgentHostDep, session: SessionDep) -> dict:
     """Settings for the agent made in the web interface (fetched at the start of every run)."""
     cfg = session.get(NetworkScanConfig, host.id)
     return {
+        "agent": _agent_release(),
         "network_scan": {
             "enabled": bool(cfg and cfg.enabled),
             "subnets": json.loads(cfg.subnets) if cfg else [],
@@ -142,5 +148,7 @@ def agent_config(host: AgentHostDep, session: SessionDep) -> dict:
 @router.get("/poll")
 def agent_poll(host: AgentHostDep) -> dict:
     """Cheap check every few minutes (agent --poll): does Lighthouse want a scan right now?
-    (Verification after an update, "Jetzt scannen".) Changes nothing."""
-    return {"scan": host.scan_requested_at is not None, "reason": host.scan_request_reason}
+    (Verification after an update, "Jetzt scannen".) Also the agent version to update to.
+    Changes nothing."""
+    return {"scan": host.scan_requested_at is not None, "reason": host.scan_request_reason,
+            "agent": _agent_release()}

@@ -1,5 +1,6 @@
 """Generates the agent installer served at /api/v1/agent/install.sh."""
 
+import hashlib
 import re
 import shlex
 from functools import lru_cache
@@ -27,6 +28,27 @@ def agent_dir() -> Path:
 
 def agent_file(name: str) -> str:
     return (agent_dir() / name).read_text(encoding="utf-8")
+
+
+AGENT_VERSION_RE = re.compile(r'^AGENT_VERSION = "([^"]+)"', re.M)
+
+
+def agent_bytes() -> bytes:
+    return (agent_dir() / "lighthouse_agent.py").read_bytes()
+
+
+@lru_cache(maxsize=4)
+def _release(path: str, mtime_ns: int) -> dict:
+    data = Path(path).read_bytes()
+    m = AGENT_VERSION_RE.search(data.decode("utf-8", "replace"))
+    return {"version": m[1] if m else None, "sha256": hashlib.sha256(data).hexdigest(),
+            "url": "/api/v1/agent/lighthouse_agent.py"}
+
+
+def agent_release() -> dict:
+    """Version and checksum of the agent this server hands out (agents update themselves to it)."""
+    path = agent_dir() / "lighthouse_agent.py"
+    return _release(str(path), path.stat().st_mtime_ns)
 
 
 def server_url(request: Request) -> str:

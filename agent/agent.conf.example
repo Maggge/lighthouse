@@ -21,3 +21,6 @@ ignore_ephemeral_loopback_ports = true
 # The poll timer (lighthouse-agent-poll.timer, every 5 minutes) asks the server whether it wants
 # a scan, e.g. to check an update Lighthouse triggered. false = only the daily scan.
 poll = true
+# Update the agent automatically when the server hands out a newer version (checked at every poll
+# and run). Only this file is replaced; re-run the installer for changes to the systemd units.
+auto_update = true

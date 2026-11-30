@@ -132,3 +132,19 @@ def test_install_script_rejects_odd_urls():
     with pytest.raises(ValueError):
         installer.render_install_script("http://evil'; rm -rf /")
     assert "SERVER_URL='http://h/p%20q'" not in installer.render_install_script("http://h/p%20q")
+
+
+def test_agent_release_is_announced(client, agent_headers, monkeypatch):
+    import hashlib
+
+    from lighthouse.config import get_settings
+
+    source = client.get("/api/v1/agent/lighthouse_agent.py").content
+    release = client.get("/api/v1/agent/poll", headers=agent_headers).json()["agent"]
+    assert release["sha256"] == hashlib.sha256(source).hexdigest()
+    assert f'AGENT_VERSION = "{release["version"]}"'.encode() in source
+    assert client.get("/api/v1/agent/config", headers=agent_headers).json()["agent"] == release
+    monkeypatch.setenv("LIGHTHOUSE_AGENT_AUTO_UPDATE", "false")
+    get_settings.cache_clear()
+    assert client.get("/api/v1/agent/poll", headers=agent_headers).json()["agent"] is None
+    get_settings.cache_clear()

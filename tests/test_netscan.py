@@ -44,8 +44,8 @@ def register_second_host(client, report, address):
 
 def test_settings_and_agent_config(client, admin, agent_headers, report):
     host_id = client.post("/api/v1/agent/scan", json=report, headers=agent_headers).json()["host_id"]
-    assert client.get("/api/v1/agent/config", headers=agent_headers).json() == {
-        "network_scan": {"enabled": False, "subnets": [], "ports": []}}
+    assert client.get("/api/v1/agent/config", headers=agent_headers).json()["network_scan"] == {
+        "enabled": False, "subnets": [], "ports": []}
 
     settings = client.get(f"/api/v1/hosts/{host_id}/network-scan", headers=admin).json()
     assert settings["enabled"] is False

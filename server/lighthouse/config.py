@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     # "negligible"). Off: these would add thousands of findings per host.
     cve_include_negligible: bool = False
 
+    # --- Agents
+    # Agents (>= 0.5.0) replace themselves with the version this server hands out when it is newer
+    # (checked at every poll, i.e. every 5 minutes). Per host: auto_update = false in agent.conf.
+    agent_auto_update: bool = True
+
     # --- Network scan (optional, per host in the web interface)
     # Devices not seen for this many days are hidden (map, lists).
     network_stale_days: int = 7

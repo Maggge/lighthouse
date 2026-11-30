@@ -368,3 +368,95 @@ def test_installer_sets_up_the_poll_timer():
     assert "/etc/systemd/system/lighthouse-agent-poll.timer" in script
     assert "OnUnitActiveSec=5min" in script and "systemctl enable --now lighthouse-agent-poll.timer" in script
     assert "/etc/cron.d/lighthouse-agent-poll" in script and "/etc/periodic/15min/lighthouse-agent-poll" in script
+
+
+# --------------------------------------------------------------------------- self update
+
+def new_agent(version="9.9.0", extra=""):
+    return ('AGENT_VERSION = "{}"\n{}print("new agent")\n'.format(version, extra)).encode()
+
+
+class UpdateServer:
+    def __init__(self, data):
+        self.data = data
+        self.downloads = 0
+
+    def download(self, path, headers=None):
+        self.downloads += 1
+        return 200, self.data
+
+
+def release_for(data, version="9.9.0"):
+    import hashlib
+    return {"version": version, "sha256": hashlib.sha256(data).hexdigest(), "url": "/api/v1/agent/lighthouse_agent.py"}
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """An installed agent file, its config and a recorder for the restart."""
+    target = tmp_path / "lib" / "lighthouse_agent.py"
+    target.parent.mkdir()
+    target.write_text('AGENT_VERSION = "0.0.1"\n')
+    (tmp_path / "state").mkdir()
+    cfg = agent.load_config(None, {"token_file": str(tmp_path / "state" / "token")})
+    restarts = []
+    monkeypatch.setattr(agent, "reexec", lambda path, argv: restarts.append((path, argv)))
+    return target, cfg, restarts
+
+
+def test_self_update_replaces_and_restarts(installed):
+    target, cfg, restarts = installed
+    data = new_agent()
+    server = UpdateServer(data)
+    assert agent.self_update(server, cfg, release_for(data), ["--poll"], path=str(target)) is True
+    assert target.read_bytes() == data and target.stat().st_mode & 0o777 == 0o755
+    assert restarts == [(str(target), ["--poll"])]
+    assert not (target.parent / "lighthouse_agent.py.new").exists()
+
+
+@pytest.mark.parametrize("case", ["checksum", "syntax", "version"])
+def test_self_update_rejects_bad_downloads(installed, case):
+    target, cfg, restarts = installed
+    good = new_agent()
+    data = {"checksum": good, "syntax": new_agent(extra="def broken(:\n"), "version": new_agent("9.8.0")}[case]
+    release = release_for(good if case == "checksum" else data)
+    if case == "checksum":
+        data = good + b"# tampered\n"
+    server = UpdateServer(data)
+    assert agent.self_update(server, cfg, release, [], path=str(target)) is False
+    assert target.read_text() == 'AGENT_VERSION = "0.0.1"\n' and restarts == []
+    # the same version is not downloaded again for a while
+    agent.self_update(server, cfg, release, [], path=str(target))
+    assert server.downloads == 1
+
+
+def test_self_update_only_newer_and_can_be_disabled(installed, monkeypatch):
+    target, cfg, restarts = installed
+    data = new_agent(agent.AGENT_VERSION)
+    server = UpdateServer(data)
+    assert agent.self_update(server, cfg, release_for(data, agent.AGENT_VERSION), [], path=str(target)) is False
+    assert agent.self_update(server, cfg, None, [], path=str(target)) is False
+    cfg["auto_update"] = "false"
+    newer = new_agent()
+    assert agent.self_update(server, cfg, release_for(newer), [], path=str(target)) is False
+    assert server.downloads == 0 and restarts == []
+    assert agent.version_tuple("0.10.0") > agent.version_tuple("0.9.3") > agent.version_tuple("0.9")
+
+
+def test_poll_triggers_self_update(agent_conf, monkeypatch):
+    conf, collected = agent_conf
+    server = FakeServer(False)
+    updates = []
+    monkeypatch.setattr(agent, "Client", server)
+    monkeypatch.setattr(agent, "self_update", lambda client, cfg, release, argv, path=None: updates.append((release, argv)))
+    server.release = {"version": "9.9.0", "sha256": "x"}
+    orig_get = server.get
+
+    def get(path, headers, attempts=1):
+        status, body = orig_get(path, headers, attempts)
+        if path == "/api/v1/agent/poll":
+            body = {**body, "agent": server.release}
+        return status, body
+    server.get = get
+    assert agent.main(["-c", conf, "--poll"]) == 0
+    assert updates == [({"version": "9.9.0", "sha256": "x"}, ["-c", conf, "--poll"])] and collected == []

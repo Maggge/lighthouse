@@ -17,6 +17,7 @@ import errno
 import fcntl
 import glob
 import gzip
+import hashlib
 import ipaddress
 import json
 import logging
@@ -37,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timezone
 
-AGENT_VERSION = "0.4.0"
+AGENT_VERSION = "0.5.0"
 DEFAULT_CONFIG = "/etc/lighthouse/agent.conf"
 
 log = logging.getLogger("lighthouse-agent")
@@ -54,6 +55,7 @@ DEFAULTS = {
     "check_updates": "true",
     "ignore_ephemeral_loopback_ports": "true",
     "poll": "true",
+    "auto_update": "true",
 }
 
 UNIT_TYPES = ("service", "timer", "socket")
@@ -1154,7 +1156,11 @@ class Client:
     def get(self, path, headers, attempts=1):
         return self._request("GET", path, None, dict(headers), attempts)
 
-    def _request(self, method, path, body, hdrs, attempts=3):
+    def download(self, path, headers=None):
+        """GET returning the raw bytes (agent update)."""
+        return self._request("GET", path, None, dict(headers or {}), 2, raw=True)
+
+    def _request(self, method, path, body, hdrs, attempts=3, raw=False):
         hdrs["User-Agent"] = "lighthouse-agent/" + AGENT_VERSION
         req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method=method)
         last_exc = None
@@ -1164,7 +1170,8 @@ class Client:
                 if self.base.startswith("https"):
                     kwargs["context"] = self.ctx
                 with urllib.request.urlopen(req, **kwargs) as resp:
-                    return resp.status, json.loads(resp.read().decode("utf-8") or "null")
+                    data = resp.read()
+                    return resp.status, data if raw else json.loads(data.decode("utf-8") or "null")
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")
                 if exc.code < 500:
@@ -1257,23 +1264,114 @@ def acquire_lock(path):
     return fh
 
 
-def scan_wanted(client, token):
-    """--poll: ask the server whether it wants a scan now (one small request)."""
+def poll(client, token):
+    """--poll: ask the server whether it wants a scan now (one small request). Returns its answer
+    ({"scan": bool, "reason": ..., "agent": {...}}) or None."""
     try:
         status, body = client.get("/api/v1/agent/poll", {"Authorization": "Bearer " + token})
     except RuntimeError as exc:
         log.debug("poll failed: %s", exc)
-        return False
+        return None
     if status == 401:
         log.error("token rejected (revoked?)")
-        return False
+        return None
     if status != 200 or not isinstance(body, dict):
         log.debug("poll: HTTP %s", status)  # 404: older server
-        return False
+        return None
     if body.get("scan"):
         log.info("scan requested by the server%s", ": " + body["reason"] if body.get("reason") else "")
-        return True
-    return False
+    return body
+
+
+# =============================================================================== self update
+
+UPDATE_RETRY_SECONDS = 6 * 3600
+
+
+def version_tuple(version):
+    parts = []
+    for part in str(version or "").split("."):
+        m = re.match(r"\d+", part)
+        parts.append(int(m.group(0)) if m else 0)
+    return tuple(parts)
+
+
+def reexec(path, argv):
+    """Start the new agent in place of this process (the lock file is closed on exec)."""
+    logging.shutdown()
+    os.execv(sys.executable, [sys.executable, path] + list(argv))
+
+
+def self_update(client, cfg, release, argv, path=None):
+    """Replace this file with the newer agent the server hands out, then re-run with the same
+    arguments. Only newer versions; the download must match the announced checksum and version
+    and compile with this Python. On any problem the current agent keeps running (and the
+    same version is not tried again for some hours). Returns False if nothing was replaced."""
+    if not release or not cfg.getboolean("auto_update"):
+        return False
+    version, digest = release.get("version"), release.get("sha256")
+    if not version or not digest or version_tuple(version) <= version_tuple(AGENT_VERSION):
+        return False
+    path = path or os.path.realpath(__file__)
+    state_dir = os.path.dirname(cfg["token_file"]) or "."
+    marker = os.path.join(state_dir, "agent-update.failed")
+    try:
+        failed_version, failed_at = (read_file(marker) or "").split()
+        if failed_version == version and time.time() - float(failed_at) < UPDATE_RETRY_SECONDS:
+            return False
+    except ValueError:
+        pass
+    if not os.access(os.path.dirname(path), os.W_OK):
+        log.warning("agent %s available, but %s is not writable", version, os.path.dirname(path))
+        return False
+
+    def failed(reason):
+        log.warning("agent update to %s failed: %s", version, reason)
+        try:
+            with open(marker, "w") as fh:
+                fh.write("{} {}\n".format(version, int(time.time())))
+        except OSError:
+            pass
+        return False
+
+    log.info("updating the agent %s -> %s", AGENT_VERSION, version)
+    try:
+        status, data = client.download(release.get("url") or "/api/v1/agent/lighthouse_agent.py")
+    except RuntimeError as exc:
+        return failed(str(exc))
+    if status != 200 or not isinstance(data, bytes):
+        return failed("HTTP {}".format(status))
+    if hashlib.sha256(data).hexdigest() != digest:
+        return failed("checksum mismatch")
+    text = data.decode("utf-8", "replace")
+    if 'AGENT_VERSION = "{}"'.format(version) not in text:
+        return failed("version mismatch in the downloaded file")
+    try:
+        compile(text, path, "exec")  # e.g. syntax this Python does not understand
+    except (SyntaxError, ValueError) as exc:
+        return failed("does not compile with Python {}: {}".format(sys.version.split()[0], exc))
+    tmp = path + ".new"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return failed(str(exc))
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+    log.info("agent updated to %s, restarting", version)
+    reexec(path, argv)
+    return True
 
 
 def load_config(path, overrides):
@@ -1289,6 +1387,7 @@ def load_config(path, overrides):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     ap = argparse.ArgumentParser(description="Lighthouse inventory agent")
     ap.add_argument("-c", "--config", default=DEFAULT_CONFIG)
     ap.add_argument("--server", help="override server_url")
@@ -1327,8 +1426,14 @@ def main(argv=None):
         client = Client(cfg)
         if args.poll:
             token = load_token(cfg["token_file"])
-            if not cfg.getboolean("poll") or token is None or not scan_wanted(client, token):
+            if not cfg.getboolean("poll") or token is None:
                 return 0  # not registered yet: the daily run registers
+            answer = poll(client, token)
+            if answer is None:
+                return 0
+            self_update(client, cfg, answer.get("agent"), argv)
+            if not answer.get("scan"):
+                return 0
         token = None if args.reregister else load_token(cfg["token_file"])
         if token is None:
             # register before the (slow) collection, so the host shows up in Lighthouse right away
@@ -1341,7 +1446,10 @@ def main(argv=None):
     scan_cfg = {}
     if client is not None:
         cache = os.path.join(os.path.dirname(cfg["token_file"]) or ".", "server-config.json")
-        scan_cfg = (server_config(client, token, cache).get("network_scan") or {})
+        server_cfg = server_config(client, token, cache)
+        if not args.poll:  # (the poll answer was checked already)
+            self_update(client, cfg, server_cfg.get("agent"), argv)
+        scan_cfg = server_cfg.get("network_scan") or {}
     if args.network_scan:
         wanted = [] if args.network_scan == "auto" else [c.strip() for c in args.network_scan.split(",") if c.strip()]
         scan_cfg = {"enabled": True, "subnets": wanted, "ports": scan_cfg.get("ports") or []}
