@@ -48,17 +48,23 @@ function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-// Semantic zoom: below FULL_SIZE_ZOOM nodes, icons, labels and lines grow in model coordinates
-// so that on screen they shrink much slower than the map (instead of turning into dots).
-const FULL_SIZE_ZOOM = 0.75;
-const SHRINK = 0.3; // 0 = constant size on screen, 1 = shrinks with the map
-const MAX_SCALE = 6;
+// Semantic zoom: when zooming out, nodes, icons and lines grow in model coordinates so that on
+// screen they stay almost as large as at 100 % instead of turning into dots.
+const FULL_SIZE_ZOOM = 1;
+const SHRINK = 0.15; // 0 = constant size on screen, 1 = shrinks with the map
+const MAX_SCALE = 8;
 let sizeScale = 1;
-let scaleCap = MAX_SCALE; // set per layout: nodes never grow into each other
+// the unfolded host and its containers/networks: the rest of the map is faded, so they may grow
+// without the overlap limit and keep their labels at any zoom
+let clusterScale = 1;
+let hostRoom = MAX_SCALE; // how far the unfolded host may grow (distance to its nearest neighbour)
+const hostScale = () => Math.max(sizeScale, Math.min(clusterScale, hostRoom));
+let scaleCap = MAX_SCALE; // per layout: node bodies never grow into each other
+let labelCap = MAX_SCALE; // per layout: labels grow only while they have room
 
-export function scaleForZoom(zoom) {
+export function scaleForZoom(zoom, cap = scaleCap) {
   if (zoom >= FULL_SIZE_ZOOM) return 1;
-  const s = Math.min(scaleCap, (FULL_SIZE_ZOOM / zoom) ** (1 - SHRINK));
+  const s = Math.min(cap, (FULL_SIZE_ZOOM / zoom) ** (1 - SHRINK));
   // geometric 2 % steps: below a pixel per step at map sizes (looks continuous), but most zoom
   // frames reuse Cytoscape's cached node textures instead of redrawing every node
   const step = Math.log(1.02);
@@ -66,14 +72,14 @@ export function scaleForZoom(zoom) {
 }
 
 /**
- * How far nodes may grow before they (incl. labels) run into their nearest neighbour: per node
- * the scale at which its box, grown around its centre, touches the closest one. A single tight
- * pair should not keep the whole map small, so the value most nodes allow wins (15th percentile).
+ * How far nodes may grow before they run into their nearest neighbour: per node the scale at
+ * which its box, grown around its centre, touches the closest one. A single tight pair should
+ * not keep the whole map small, so the value most nodes allow wins (percentile).
  * Dense layouts (tree rows) keep small nodes, airy ones get large nodes.
  */
-function computeScaleCap(nodes) {
+function computeCap(nodes, includeLabels, percentile, air, round = false) {
   const boxes = nodes.map((n) => {
-    const bb = n.boundingBox({ includeLabels: true });
+    const bb = n.boundingBox({ includeLabels });
     return { x: (bb.x1 + bb.x2) / 2, y: (bb.y1 + bb.y2) / 2, w: bb.w / 2, h: bb.h / 2, near: MAX_SCALE };
   }).sort((a, b) => a.x - b.x);
   if (boxes.length < 2) return MAX_SCALE;
@@ -83,25 +89,39 @@ function computeScaleCap(nodes) {
     for (let j = i + 1; j < boxes.length; j++) {
       const b = boxes[j];
       if (b.x - a.x > (a.w + maxW) * MAX_SCALE) break; // sorted by x: the rest is further away
-      const fit = Math.max(Math.abs(b.x - a.x) / (a.w + b.w), Math.abs(b.y - a.y) / (a.h + b.h));
+      // round bodies: centre distance vs. radii; labels: axis-aligned boxes
+      const fit = round
+        ? Math.hypot(b.x - a.x, b.y - a.y) / (Math.max(a.w, a.h) + Math.max(b.w, b.h))
+        : Math.max(Math.abs(b.x - a.x) / (a.w + b.w), Math.abs(b.y - a.y) / (a.h + b.h));
       a.near = Math.min(a.near, fit);
       b.near = Math.min(b.near, fit);
     }
   }
   const sorted = boxes.map((b) => b.near).sort((x, y) => x - y);
-  return Math.max(1, sorted[Math.floor(sorted.length * 0.15)] * 0.92); // a little air
+  return Math.max(1, sorted[Math.floor(sorted.length * percentile)] * air);
 }
 
-// zoomed far out: only hosts and networks keep their labels
-const minorHidden = () => sizeScale >= 2;
+function computeCaps(nodes) {
+  scaleCap = computeCap(nodes, false, 0.25, 0.97, true);
+  labelCap = Math.min(scaleCap, computeCap(nodes, true, 0.15, 0.92));
+}
+
+// labels stop growing (and lose extras) once they would run into each other
+// (short host names fit under their node: they grow at least 80 % as much as the nodes)
+const labelScale = () => Math.min(sizeScale, Math.max(labelCap, 1 + (sizeScale - 1) * 0.8));
+const labelsCrowded = () => sizeScale > labelCap * 1.02;
+// crowded: only hosts and networks keep their labels
+const minorHidden = labelsCrowded;
 
 // Containers and the host-local networks (Docker bridges …) of a host are folded into the host
 // and only unfold when the host is selected (or the map search finds something inside).
 const expandedHosts = new Set();
+const clusterBase = new Map(); // host id -> direction of its fan
 
 function hostLabel(n) {
   const hidden = n.data("clusterContainers");
-  return hidden && !expandedHosts.has(n.id()) ? `${n.data("label")}\n+${hidden} Container` : n.data("label");
+  return hidden && !expandedHosts.has(n.id()) && !labelsCrowded()
+    ? `${n.data("label")}\n+${hidden} Container` : n.data("label");
 }
 
 const SIZE_PROPS = new Set([
@@ -109,18 +129,27 @@ const SIZE_PROPS = new Set([
   "text-margin-y", "underlay-padding", "text-max-width", "corner-radius", "background-position-x",
   "text-background-padding", "outline-width", "outline-offset",
 ]);
+// label sizes below/next to a node follow labelScale(); the subnet label sits inside its pill
+const LABEL_PROPS = new Set(["font-size", "text-margin-x", "text-margin-y", "text-max-width", "text-background-padding"]);
 
-function scaled(value) {
-  if (typeof value === "number") return () => value * sizeScale;
-  if (value === "data(w)") return (ele) => ele.data("w") * sizeScale;
+function scaled(value, label, cluster) {
+  const factor = cluster ? () => clusterScale : label ? labelScale : () => sizeScale;
+  if (typeof value === "number") return () => value * factor();
+  if (value === "data(w)") return (ele) => ele.data("w") * factor();
   return value;
 }
 
 function scaleStyles(styles) {
-  return styles.map(({ selector, style }) => ({
-    selector,
-    style: Object.fromEntries(Object.entries(style).map(([k, val]) => [k, SIZE_PROPS.has(k) ? scaled(val) : val])),
-  }));
+  return styles.map(({ selector, style }) => {
+    const inside = selector.includes("subnet");
+    const cluster = selector.includes(".unfolded");
+    return {
+      selector,
+      style: Object.fromEntries(Object.entries(style).map(([k, val]) => [
+        k, SIZE_PROPS.has(k) ? scaled(val, !inside && LABEL_PROPS.has(k), cluster) : val,
+      ])),
+    };
+  });
 }
 
 function graphStyle() {
@@ -150,7 +179,7 @@ function baseStyle() {
       style: {
         label: (n) => {
           const type = n.data("type");
-          if (minorHidden() && (type === "container" || type === "device")) return "";
+          if (minorHidden() && (type === "container" || type === "device") && !n.hasClass("unfolded")) return "";
           return type === "host" ? hostLabel(n) : n.data("label");
         },
         "font-family": v.sans,
@@ -264,6 +293,39 @@ function baseStyle() {
     {
       selector: "node[type='subnet'][?local]",
       style: { "border-style": "dashed", height: 34, "corner-radius": 17, "font-size": 12, color: v.muted, "background-opacity": 0.6 },
+    },
+    // unfolded group (containers and local networks of the selected host): own scale, labels always
+    // the host itself grows only until it would touch its nearest regular neighbour
+    {
+      selector: "node.unfolded[type='host']",
+      style: {
+        width: () => 74 * hostScale(), height: () => 74 * hostScale(), "border-width": () => 3.5 * hostScale(),
+        "background-width": () => 36 * hostScale(), "background-height": () => 36 * hostScale(),
+        "font-size": () => 15 * hostScale(), "text-margin-y": () => 9 * hostScale(),
+        "underlay-padding": () => 9 * hostScale(), "min-zoomed-font-size": 0,
+      },
+    },
+    {
+      selector: "node.unfolded[type='container']",
+      style: {
+        width: 50, height: 50, "border-width": 2.5, "corner-radius": 12, "background-width": 26, "background-height": 26,
+        "font-size": 12.5, "text-margin-y": 7, "text-background-padding": 4, "min-zoomed-font-size": 0,
+      },
+    },
+    {
+      selector: "node.unfolded[type='device']",
+      style: {
+        width: 52, height: 52, "border-width": 2.5, "background-width": 30, "background-height": 30,
+        "font-size": 12, "text-margin-y": 7, "text-max-width": 180, "text-background-padding": 4, "min-zoomed-font-size": 0,
+      },
+    },
+    { selector: "node.unfolded[type='device'][?named]", style: { "background-width": 26, "background-height": 26 } },
+    {
+      selector: "node.unfolded[type='subnet']",
+      style: {
+        width: "data(w)", height: 34, "corner-radius": 17, "font-size": 12, "text-margin-x": 12,
+        "background-width": 20, "background-height": 20, "background-position-x": 15, "min-zoomed-font-size": 0,
+      },
     },
     {
       selector: "edge",
@@ -765,11 +827,11 @@ export default {
     relayout(animate = false) {
       this.saveSettings();
       if (!this.cy.elements().length) return;
-      this.setSizeScale(1); // lay out with the normal node sizes
+      this.setSizeScale(1, 1); // lay out with the normal node sizes
       this.syncClusters(new Set()); // folded while laying out; they unfold around the new positions
       const layout = this.cy.elements(":visible").layout(layoutOptions(this.settings.layout, this.cy, animate));
       const done = (animateFit) => {
-        scaleCap = computeScaleCap(this.cy.nodes(":visible"));
+        computeCaps(this.cy.nodes(":visible"));
         this.fit(animateFit);
         this.syncClusters();
       };
@@ -801,7 +863,7 @@ export default {
       let bb = eles.boundingBox({ includeLabels: true });
       let zoom = fitZoom(bb);
       for (let i = 0; i < 2 && scaleForZoom(zoom) !== sizeScale; i++) {
-        this.setSizeScale(scaleForZoom(zoom));
+        this.setSizeScale(...this.scalesForZoom(zoom));
         bb = eles.boundingBox({ includeLabels: true });
         zoom = fitZoom(bb);
       }
@@ -809,7 +871,7 @@ export default {
         x: inset.left + (w - bb.w * zoom) / 2 - bb.x1 * zoom,
         y: inset.top + (h - bb.h * zoom) / 2 - bb.y1 * zoom,
       };
-      this.cy.minZoom(Math.max(0.02, Math.min(0.5, zoom * 0.6)));
+      this.cy.minZoom(Math.max(0.02, Math.min(0.4, zoom * 0.35)));
       if (animate && !reducedMotion()) {
         this.stopWheelZoom();
         this.cy.animate({ zoom, pan }, { duration: 450, easing: "ease-in-out-cubic" });
@@ -896,7 +958,9 @@ export default {
       let changed = false;
       for (const host of [...expandedHosts]) {
         if (!wanted.has(host)) {
-          this.clusterNodes(host).stop().addClass("collapsed");
+          this.clusterNodes(host).stop().addClass("collapsed").removeClass("unfolded");
+          this.cy.getElementById(host).removeClass("unfolded");
+          clusterBase.delete(host);
           expandedHosts.delete(host);
           changed = true;
         }
@@ -920,6 +984,55 @@ export default {
       const mid = { x: (rest.x1 + rest.x2) / 2, y: (rest.y1 + rest.y2) / 2 };
       let base = Math.atan2(c.y - mid.y, c.x - mid.x);
       if (!Number.isFinite(base) || (Math.abs(c.x - mid.x) < 1 && Math.abs(c.y - mid.y) < 1)) base = Math.PI / 2;
+      // open the fan into the widest free gap between the host's neighbours and nearby nodes
+      const others = this.cy.nodes(":visible").not(host).not(members);
+      const near = others.filter((o) => {
+        const p = o.position();
+        return o.edgesWith(host).length || Math.hypot(p.x - c.x, p.y - c.y) < 400 * sizeScale;
+      });
+      const angles = near.map((o) => Math.atan2(o.position().y - c.y, o.position().x - c.x)).sort((a, b) => a - b);
+      if (angles.length) {
+        let best = -1;
+        angles.forEach((a, i) => {
+          const next = i + 1 < angles.length ? angles[i + 1] : angles[0] + 2 * Math.PI;
+          if (next - a > best) {
+            best = next - a;
+            base = a + (next - a) / 2;
+          }
+        });
+      }
+      // the host may grow until it touches its nearest neighbour
+      hostRoom = MAX_SCALE;
+      others.forEach((o) => {
+        const p = o.position();
+        const d = Math.hypot(p.x - c.x, p.y - c.y);
+        const other = Math.max(o.width(), o.height()) / 2;
+        hostRoom = Math.min(hostRoom, ((d - other) * 0.9) / 37);
+      });
+      clusterBase.set(hostId, base);
+      host.addClass("unfolded");
+      members.addClass("unfolded");
+      const target = this.clusterTargets(hostId);
+      const animate = !reducedMotion();
+      members.forEach((m) => {
+        const to = target.get(m.id()) || c;
+        m.stop();
+        if (animate) {
+          m.position({ x: c.x, y: c.y });
+          m.removeClass("collapsed");
+          m.animate({ position: to }, { duration: 380, easing: "ease-out-cubic" });
+        } else {
+          m.position(to);
+          m.removeClass("collapsed");
+        }
+      });
+    },
+    // fan positions around the host for the current clusterScale
+    clusterTargets(hostId) {
+      const host = this.cy.getElementById(hostId);
+      const members = this.clusterNodes(hostId);
+      const c = host.position();
+      const base = clusterBase.get(hostId) ?? Math.PI / 2;
 
       const subnets = members.filter("[type='subnet']");
       const groups = subnets.map((sn) => ({ subnet: sn, leaves: [] }));
@@ -937,7 +1050,7 @@ export default {
       });
       direct.forEach((l) => slots.push(l));
       const n = slots.length;
-      const s = sizeScale;
+      const s = clusterScale;
       const arc = Math.min(2 * Math.PI, Math.max(0.9, n * 0.62));
       const full = arc >= 2 * Math.PI - 0.01;
       const step = n > 1 ? arc / (full ? n : n - 1) : 0;
@@ -952,32 +1065,37 @@ export default {
         const a = (angle(g.range[0]) + angle(g.range[1])) / 2;
         target.set(g.subnet.id(), { x: c.x + inner * Math.cos(a), y: c.y + inner * Math.sin(a) });
       });
-      const animate = !reducedMotion();
-      members.forEach((m) => {
-        const to = target.get(m.id()) || c;
-        m.stop();
-        if (animate) {
-          m.position({ x: c.x, y: c.y });
-          m.removeClass("collapsed");
-          m.animate({ position: to }, { duration: 380, easing: "ease-out-cubic" });
-        } else {
-          m.position(to);
-          m.removeClass("collapsed");
-        }
-      });
+      return target;
     },
-    setSizeScale(value) {
-      if (value === sizeScale) return;
+    setSizeScale(value, cluster = clusterScale) {
+      if (value === sizeScale && cluster === clusterScale) return;
+      const clusterChanged = cluster !== clusterScale;
       sizeScale = value;
+      clusterScale = cluster;
+      if (clusterChanged && expandedHosts.size) {
+        // the unfolded fan grows with its nodes, so they keep their distance
+        this.cy.batch(() => {
+          for (const host of expandedHosts) {
+            const target = this.clusterTargets(host);
+            this.clusterNodes(host).forEach((m) => {
+              const to = target.get(m.id());
+              if (to) m.stop().position(to);
+            });
+          }
+        });
+      }
       this.cy.style().update();
     },
+    scalesForZoom(zoom) {
+      return [scaleForZoom(zoom), scaleForZoom(zoom, MAX_SCALE)];
+    },
     onZoomScale() {
-      const next = scaleForZoom(this.cy.zoom());
-      if (next === sizeScale || this.scaleRaf) return;
+      const [next, cluster] = this.scalesForZoom(this.cy.zoom());
+      if ((next === sizeScale && cluster === clusterScale) || this.scaleRaf) return;
       // at most one style update per frame
       this.scaleRaf = requestAnimationFrame(() => {
         this.scaleRaf = null;
-        this.setSizeScale(scaleForZoom(this.cy.zoom()));
+        this.setSizeScale(...this.scalesForZoom(this.cy.zoom()));
       });
     },
     // Cytoscape zooms in fixed jumps per wheel notch. Instead: wheel and trackpad pinch set a target
