@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import BinaryIO
 from urllib.parse import quote
 
 import httpx
@@ -287,8 +288,9 @@ def _modified_since(http: httpx.Client, base: str, since: datetime | None,
     return newest, ids
 
 
-def _zip_records(path: str, source: Source) -> Iterator[tuple[str, dict]]:
-    with zipfile.ZipFile(path) as zf:
+def _zip_records(file: BinaryIO, source: Source) -> Iterator[tuple[str, dict]]:
+    # takes the open file rather than its path: Windows won't reopen a NamedTemporaryFile
+    with zipfile.ZipFile(file) as zf:
         for info in zf.infolist():
             name = info.filename.rsplit("/", 1)[-1]
             if not name.endswith(".json") or not name.startswith(source.record_prefixes):
@@ -370,7 +372,7 @@ def _sync_full(session: Session, http: httpx.Client, source: Source, targets: li
         tmp.flush()
         seen: set[str] = set()
         batch: list[Parsed] = []
-        for n, (rid, data) in enumerate(_zip_records(tmp.name, source), 1):
+        for n, (rid, data) in enumerate(_zip_records(tmp, source), 1):
             parsed = parse_record(data, source, targets)
             if parsed is not None:
                 batch.append(parsed)
