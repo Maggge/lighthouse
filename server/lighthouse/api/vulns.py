@@ -483,6 +483,16 @@ def feed_status(session: Session) -> FeedStatus:
         select(Job).where(Job.kind.in_(sync_kinds), Job.status == JobStatus.FAILED)
         .order_by(Job.finished_at.desc()).limit(5)
     ).all()
+
+    def superseded(job: Job) -> bool:
+        """A later successful run of the same job clears the failure."""
+        same = Job.dedup_key == job.dedup_key if job.dedup_key else Job.payload == job.payload
+        return session.exec(
+            select(Job.id).where(Job.kind == job.kind, same, Job.status == JobStatus.DONE,
+                                 Job.finished_at > job.finished_at).limit(1)
+        ).first() is not None
+
+    failed = [j for j in failed if not superseded(j)]
     pending = session.exec(
         select(func.count()).select_from(Job)
         .where(Job.kind == "cve.match_host", Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]))

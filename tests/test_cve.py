@@ -313,6 +313,24 @@ def test_sync_api_permissions(client, admin, engine, make_viewer_session):
         assert len(s.exec(select(Job).where(Job.kind == "cve.sync")).all()) == 1
 
 
+def test_failed_sync_hidden_after_later_success(engine):
+    from datetime import timedelta
+
+    from lighthouse.api.vulns import feed_status
+    from lighthouse.models import utcnow
+
+    now = utcnow()
+    with Session(engine) as s:
+        for base, status, at in [("Debian", "failed", now - timedelta(minutes=20)),
+                                 ("Debian", "done", now - timedelta(minutes=5)),
+                                 ("Alpine", "failed", now - timedelta(minutes=20))]:
+            s.add(Job(kind="cve.sync_ecosystem", payload=json.dumps({"base": base}), status=status,
+                      dedup_key=f"cve.sync_ecosystem:{base}", finished_at=at, last_error="kaputt"))
+        s.commit()
+        failed = [j for j in feed_status(s).jobs if j.status == "failed"]
+    assert [j.payload["base"] for j in failed] == ["Alpine"]
+
+
 def test_sources_cover_supported_distributions():
     assert set(SOURCES) == {"Debian", "Ubuntu", "Alpine", "AlmaLinux", "Rocky Linux", "Red Hat"}
     assert SOURCES["Red Hat"].keep_ecosystem.match("Red Hat:enterprise_linux:9::baseos")
